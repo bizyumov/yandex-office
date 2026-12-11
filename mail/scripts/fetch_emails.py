@@ -94,6 +94,7 @@ class EmailFetcher:
         self.downloaded: list[dict[str, Any]] = []
         self.account_counts: dict[str, int] = {}
         self.filter_counts: dict[str, int] = {}
+        self.failures: list[dict[str, str]] = []
         self.run_options = {
             "filter": self._clean_value(filter_name),
             "sender": self._clean_value(sender),
@@ -667,28 +668,63 @@ class EmailFetcher:
         return any(not value.isascii() for value in criteria)
 
     @staticmethod
-    def _extract_uid(fetch_response: Any) -> int | None:
-        """Extract a UID integer from an IMAP FETCH response."""
-        if not fetch_response:
-            return None
-        for item in fetch_response:
-            if isinstance(item, tuple):
-                candidates = [part for part in item if isinstance(part, (bytes, str))]
-            elif isinstance(item, (bytes, str)):
-                candidates = [item]
-            else:
+    def _fetch_uid_attribute(attributes: bytes) -> bytes | None:
+        """Read UID from outer FETCH name/value pairs, never from their contents."""
+        fields: list[bytes] = []
+        depth = 0
+        for match in re.finditer(rb'"(?:\\.|[^"\\])*"|[()]|[^ ()"]+|"', attributes):
+            token = match[0]
+            if token == b'"' or (token == b")" and depth == 0):
+                raise imaplib.IMAP4.error("FETCH returned malformed attributes")
+            if token == b")":
+                depth -= 1
                 continue
+            if depth == 0:
+                if fields and attributes[match.start() - 1:match.start()] != b" ":
+                    raise imaplib.IMAP4.error("FETCH attributes are not separated by a space")
+                fields.append(token)
+            if token == b"(":
+                depth += 1
+        if depth or len(fields) % 2:
+            raise imaplib.IMAP4.error("FETCH returned malformed attributes")
+        matches = [value for key, value in zip(fields[::2], fields[1::2]) if key.upper() == b"UID"]
+        if not matches:
+            return None
+        if len(matches) != 1 or not re.fullmatch(rb"[1-9][0-9]*", matches[0]):
+            raise imaplib.IMAP4.error("FETCH returned an invalid UID attribute")
+        return matches[0]
 
-            for candidate in candidates:
-                if isinstance(candidate, bytes):
-                    match = re.search(rb"UID (\d+)", candidate)
-                    if match:
-                        return int(match.group(1))
-                else:
-                    match = re.search(r"UID (\d+)", candidate)
-                    if match:
-                        return int(match.group(1))
-        return None
+    @classmethod
+    def _fetch_sequence_uids(cls, conn, sequences: list[bytes]) -> list[bytes]:
+        """Resolve SEARCH results with bounded sequence sets, not UID SEARCH."""
+        uids: dict[bytes, bytes] = {}
+        seen_uids: set[bytes] = set()
+        batch_size = 100
+        for offset in range(0, len(sequences), batch_size):
+            batch = sequences[offset:offset + batch_size]
+            expected = set(batch)
+            status, records = conn.fetch(b",".join(batch), "(UID)")
+            if status != "OK":
+                raise imaplib.IMAP4.error(f"FETCH sequence set returned {status}")
+            for record in records or ():
+                header = record[0] if isinstance(record, tuple) and record else record
+                if isinstance(header, str):
+                    header = header.encode("ascii", errors="replace")
+                if not isinstance(header, bytes):
+                    continue
+                sequence = re.match(rb"([1-9][0-9]*) \(", header)
+                if not sequence or sequence[1] not in expected or not header.endswith(b")"):
+                    continue
+                uid = cls._fetch_uid_attribute(header[sequence.end():-1])
+                if uid is None:
+                    continue  # Unsolicited FETCH updates need not contain a UID.
+                if sequence[1] in uids or uid in seen_uids:
+                    raise imaplib.IMAP4.error("FETCH returned an inconsistent sequence-to-UID mapping")
+                uids[sequence[1]] = uid
+                seen_uids.add(uid)
+            if expected.difference(uids):
+                raise imaplib.IMAP4.error("FETCH omitted a requested search match")
+        return [uids[sequence] for sequence in sequences]
 
     @staticmethod
     def _extract_message_bytes(fetch_response: Any) -> bytes | None:
@@ -747,23 +783,33 @@ class EmailFetcher:
 
         if self._criteria_has_nonascii(criteria):
             encoded = [value.encode("utf-8") for value in criteria]
-            typ, data = conn.search("UTF-8", *encoded)
-            if typ != "OK" or not data or not data[0]:
-                return []
+            # Keep ALL for the tested Yandex search path. In IMAP4rev1 a
+            # quoted string is 7-bit; send a non-ASCII SUBJECT as a literal.
+            subject = criteria[-1]
+            if subject.startswith('SUBJECT "') and subject.endswith('"') and not subject.isascii():
+                conn.literal = subject[len('SUBJECT "'):-1].encode("utf-8")
+                try:
+                    typ, data = conn.search("UTF-8", b"ALL", *encoded[:-1], b"SUBJECT")
+                finally:
+                    conn.literal = None
+            else:
+                typ, data = conn.search("UTF-8", b"ALL", *encoded)
+            sequences = list(dict.fromkeys(self._search_numbers(typ, data, "SEARCH")))
+            return self._fetch_sequence_uids(conn, sequences)
 
-            uid_bytes: list[bytes] = []
-            for sequence_id in data[0].split():
-                _, fetch_response = conn.fetch(sequence_id, "(UID)")
-                uid = self._extract_uid(fetch_response)
-                if uid is None:
-                    continue
-                uid_bytes.append(str(uid).encode("ascii"))
-            return uid_bytes
+        typ, data = conn.uid("SEARCH", None, *criteria)
+        return self._search_numbers(typ, data, "UID SEARCH")
 
-        typ, uid_data = conn.uid("SEARCH", None, *criteria)
-        if typ != "OK" or not uid_data or not uid_data[0]:
-            return []
-        return list(uid_data[0].split())
+    @staticmethod
+    def _search_numbers(typ: str, data: list[bytes], command: str) -> list[bytes]:
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"{command} returned {typ}")
+        if not data or not all(isinstance(part, bytes) for part in data):
+            raise imaplib.IMAP4.error(f"{command} returned no valid result")
+        numbers = [number for part in data for number in part.split()]
+        if any(not number.isdigit() or int(number) == 0 for number in numbers):
+            raise imaplib.IMAP4.error(f"{command} returned an invalid message number")
+        return numbers
 
     def _search_emails_by_criteria(
         self,
@@ -775,9 +821,9 @@ class EmailFetcher:
     ) -> list[tuple[int, bytes]]:
         """Search for emails using pre-built IMAP criteria within UID bounds."""
         search_criteria = list(criteria)
-        if max_uid is not None:
-            if max_uid <= 0:
-                return []
+        if max_uid is not None and max_uid <= last_uid:
+            return []
+        if max_uid is not None and not self._criteria_has_nonascii(criteria):
             search_criteria = ["UID", f"1:{max_uid}", *search_criteria]
 
         result = []
@@ -834,7 +880,10 @@ class EmailFetcher:
     ):
         """Fetch message data through the shared auth-dispatched IMAP boundary."""
 
-        return conn.uid("FETCH", uid_bytes, query)
+        status, response = conn.uid("FETCH", uid_bytes, query)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"Message FETCH returned {status}")
+        return status, response
 
     def _process_email(
         self,
@@ -1036,7 +1085,8 @@ class EmailFetcher:
                 if attempt < 2:
                     time.sleep(2 ** attempt)
         if conn is None:
-            logger.error("All connection attempts failed")
+            logger.error("All connection attempts failed for account=%s filter=%s", account_name, filter_name)
+            self.failures.append({"account": account_name, "filter": filter_name, "stage": "connect"})
             return 0
 
         any_branches = run_filter.get("any") if isinstance(run_filter.get("any"), list) else None
@@ -1046,7 +1096,12 @@ class EmailFetcher:
             for key, value in account_state.items()
             if isinstance(key, str) and key.startswith("sha256:")
         }
+        has_saved_subject_cursor = any(
+            branch.get("subject") and isinstance(branch_state.get(str(branch["branch_key"])), int)
+            for branch in any_branches or ()
+        )
         branch_last_uids: dict[str, int] = {}
+        missing_keys: set[str] = set()
         single_uid = self.run_options.get("uid")
         if single_uid is not None:
             matching = [(single_uid, str(single_uid).encode("ascii"), None)]
@@ -1100,7 +1155,12 @@ class EmailFetcher:
                         found_by_uid: dict[int, bytes] = {}
                         for branch in branch_group:
                             branch_key = str(branch["branch_key"])
-                            branch_floor = last_uid if update_keys is not None else branch_last_uids[branch_key]
+                            saved_floor = branch_state.get(branch_key)
+                            if (max_uid is None and branch.get("subject") and isinstance(saved_floor, int)
+                                    and self.run_options.get("from_uid") is None):
+                                branch_floor = saved_floor
+                            else:
+                                branch_floor = last_uid if update_keys is not None else branch_last_uids[branch_key]
                             branch_matches = self._search_emails(
                                 conn,
                                 branch.get("sender"),
@@ -1134,11 +1194,6 @@ class EmailFetcher:
                                 max_uid=high_water_uid,
                                 update_keys=missing_keys,
                             )
-                        if persist_state:
-                            for branch_key in missing_keys:
-                                account_state[branch_key] = None
-                                branch_state[branch_key] = None
-                            self._save_state()
                     add_matches(
                         any_branches,
                         last_uid=high_water_uid,
@@ -1153,7 +1208,7 @@ class EmailFetcher:
                         f"branches={sorted(all_branch_keys)} "
                         f"error={exc}"
                     )
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
                 matching = [matching_by_uid[uid] for uid in sorted(matching_by_uid)]
@@ -1167,7 +1222,7 @@ class EmailFetcher:
                 before = run_filter.get("before_date")
                 if not any([sender, subject, since, before]):
                     logger.error("No mail filter criteria configured for this run")
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
                 try:
@@ -1191,9 +1246,10 @@ class EmailFetcher:
                         "branches=[] "
                         f"error={exc}"
                     )
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
+        capped = max_messages is not None and len(matching) > max_messages
         if max_messages is not None:
             matching = matching[:max_messages]
             logger.info(f"Found {len(matching)} new emails (capped by --num)")
@@ -1252,7 +1308,9 @@ class EmailFetcher:
                     self.downloaded.append(row)
                 except Exception as exc:
                     logger.warning(f"Dry-run header fetch failed for UID {uid}: {exc}")
-            conn.logout()
+                    self._record_imap_failure(conn, account_name, filter_name, "fetch")
+                    return len(self.downloaded) - pending_before
+            self._logout_imap(conn)
             logger.info("Disconnected (dry-run)")
             return len(self.downloaded) - pending_before
 
@@ -1273,55 +1331,64 @@ class EmailFetcher:
                     filter_name,
                     ctx=api_ctx,
                 )
-                if meta:
-                    self.downloaded.append(meta)
-                    if persist_state:
-                        if any_branches:
-                            keys_to_update = update_keys or {
-                                str(branch["branch_key"]) for branch in any_branches
-                            }
-                            for branch in any_branches:
-                                matched_branch_key = str(branch["branch_key"])
-                                if matched_branch_key not in keys_to_update:
-                                    continue
-                                if self._branch_matches_meta(branch, meta):
-                                    account_state[matched_branch_key] = uid
-                                    branch_state[matched_branch_key] = uid
-                                else:
-                                    current_branch_value = branch_state.get(matched_branch_key)
-                                    if not isinstance(current_branch_value, int):
-                                        account_state[matched_branch_key] = None
-                                        branch_state[matched_branch_key] = None
-                            self._update_last_uid(account_name, filter_name, uid)
-                            self._update_last_received_date(
-                                account_name,
-                                filter_name,
-                                meta.get("timestamp"),
-                            )
-                            self._save_state()
-                        else:
-                            self._update_last_uid(account_name, filter_name, uid)
-                            self._update_last_received_date(
-                                account_name,
-                                filter_name,
-                                meta.get("timestamp"),
-                            )
-                            self._save_state()
-                    fetched_count += 1
-                    logger.info(
-                        f"  OK: {meta['subject'][:50]} "
-                        f"attachments={len(meta['attachments'])}"
-                    )
+                if not meta or meta.get("partial"):
+                    raise ValueError("Message was not completely saved")
+                if persist_state:
+                    if any_branches:
+                        keys_to_update = update_keys or {
+                            str(branch["branch_key"]) for branch in any_branches
+                        }
+                        for branch in any_branches:
+                            key = str(branch["branch_key"])
+                            if key not in keys_to_update:
+                                continue
+                            previous_uid = branch_state.get(key)
+                            if self._branch_matches_meta(branch, meta):
+                                next_uid = max(uid, previous_uid) if isinstance(previous_uid, int) else uid
+                                account_state[key] = branch_state[key] = next_uid
+                    if not has_saved_subject_cursor or uid >= self._get_last_uid(account_name, filter_name):
+                        self._update_last_uid(account_name, filter_name, uid)
+                        self._update_last_received_date(account_name, filter_name, meta.get("timestamp"))
+                    self._save_state()
+                self.downloaded.append(meta)
+                fetched_count += 1
+                logger.info(
+                    f"  OK: {meta['subject'][:50]} "
+                    f"attachments={len(meta['attachments'])}"
+                )
             except Exception as exc:
                 logger.error(f"  Failed UID {uid}: {exc}")
+                self._record_imap_failure(conn, account_name, filter_name, "fetch")
+                return fetched_count
 
             # Throttle between iterations (except after the last message).
             if idx < len(matching) - 1 and sleep_seconds > 0:
                 time.sleep(sleep_seconds)
 
-        conn.logout()
+        # A failed or capped pass must not mark an unconsumed backfill complete.
+        uninitialized_keys = missing_keys.difference(account_state)
+        if persist_state and not capped and uninitialized_keys:
+            for key in uninitialized_keys:
+                account_state[key] = None
+            self._save_state()
+
+        self._logout_imap(conn)
         logger.info("Disconnected")
         return fetched_count
+
+    def _record_search_failure(self, conn, account_name: str, filter_name: str) -> None:
+        self._record_imap_failure(conn, account_name, filter_name, "search")
+
+    def _record_imap_failure(self, conn, account_name: str, filter_name: str, stage: str) -> None:
+        self.failures.append({"account": account_name, "filter": filter_name, "stage": stage})
+        self._logout_imap(conn)
+
+    @staticmethod
+    def _logout_imap(conn) -> None:
+        try:
+            conn.logout()
+        except (imaplib.IMAP4.error, OSError) as exc:
+            logger.warning("IMAP logout failed: %s", exc)
 
     def fetch_all(self, num_messages: int | None = None, dry_run: bool = False) -> list[dict]:
         """Fetch from all selected accounts.
@@ -1333,6 +1400,7 @@ class EmailFetcher:
         accounts = self._resolve_accounts()
         self.account_counts = {account["name"]: 0 for account in accounts}
         self.filter_counts = {}
+        self.failures = []
 
         for run_filter in self.run_filters:
             filter_name = run_filter["name"]
@@ -1492,6 +1560,7 @@ def main() -> None:
         "preview_body": bool(args.preview_body) if args.dry_run else False,
         "accounts": fetcher.account_counts,
         "filter_counts": fetcher.filter_counts,
+        "failures": fetcher.failures,
     }
 
     if args.dry_run:
@@ -1511,6 +1580,8 @@ def main() -> None:
             )
 
     print(json.dumps(response, ensure_ascii=False, indent=2))
+    if fetcher.failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
