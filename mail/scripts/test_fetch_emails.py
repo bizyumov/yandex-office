@@ -70,7 +70,7 @@ class SearchConn:
 
     def fetch(self, sequence, query):
         assert query == "(UID)"
-        return "OK", [sequence + b" (UID " + self.sequence_uids[sequence] + b")"]
+        return "OK", [n + b" (UID " + self.sequence_uids[n] + b")" for n in sequence.split(b",")]
 
     def uid(self, command, *args):
         self.uid_calls.append((command, args))
@@ -699,6 +699,84 @@ def test_search_emails_normalizes_yo_in_subject_for_yandex_imap() -> None:
     ]
 
 
+def test_utf8_search_resolves_large_result_in_bounded_sequence_sets() -> None:
+    sequences = {str(n).encode(): str(n + 1000).encode() for n in range(1, 202)}
+
+    class Mailbox(SearchConn):
+        def __init__(self):
+            super().__init__(sequence_uids=sequences)
+            self.batches = []
+
+        def fetch(self, sequence, query):
+            assert query == "(UID)"
+            batch = sequence.split(b",")
+            assert len(batch) <= 100
+            self.batches.append(batch)
+            return "OK", [n + b" (UID " + sequences[n] + b")" for n in reversed(batch)]
+
+    conn = Mailbox()
+    result = build_fetcher()._search_emails(conn, None, 1000, subject="Конспект встречи")
+    assert [uid for uid, _ in result] == list(range(1001, 1202))
+    assert [len(batch) for batch in conn.batches] == [100, 100, 1]
+    assert not conn.uid_calls
+
+
+@pytest.mark.parametrize("reply", [
+    [b"1 (UID 41)"],
+    [b"1 (UID 41)", b"1 (UID 42)", b"3 (UID 44)"],
+    [b"1 (UID 41)", b"3 (UID 41)"],
+])
+def test_utf8_search_rejects_incomplete_or_inconsistent_mapping(reply) -> None:
+    class Mailbox(SearchConn):
+        def fetch(self, sequence, query):
+            return "OK", reply
+
+    conn = Mailbox(sequence_uids={b"1": b"41", b"3": b"44"})
+    with pytest.raises(mail_fetch.imaplib.IMAP4.error):
+        build_fetcher()._search_emails(conn, None, 40, subject="Конспект встречи")
+
+
+def test_telemost_lagging_subject_branch_is_not_hidden_by_newer_recording(tmp_path) -> None:
+    summary, recording = "Конспект встречи", "Запись встречи"
+    fetcher = build_fetcher(filters={"telemost": {"any": [{"subject": summary}, {"subject": recording}]}},
+                            run_options={"account": "alex", "filter": "telemost"})
+    fetcher.data_dir = tmp_path
+    rule = fetcher.run_filters[0]
+    summary_key, recording_key = [branch["branch_key"] for branch in rule["any"]]
+    state = fetcher.state["filters"]["telemost"]["accounts"]["alex"]
+    state.update({summary_key: 10, recording_key: 12, "last_uid": 12, "last_received_date": "2026-02-09"})
+    fetcher._connect_imap = lambda *_: LogoutConn()
+    fetcher._search_emails = lambda _conn, _sender, floor, *, subject, **_kw: [
+        (uid, str(uid).encode()) for uid in ([11] if subject == summary else [12]) if uid > floor
+    ]
+    fetcher._process_email = lambda *_a, **_kw: {
+        "imap_uid": 11, "subject": summary, "timestamp": "2026-02-08T19:00:00Z", "attachments": [],
+    }
+    account = {"name": "alex", "email": "user@example.com"}
+    assert fetcher.fetch_account(account, rule) == 1
+    assert (state[summary_key], state[recording_key], state["last_uid"], state["last_received_date"]) == (11, 12, 12, "2026-02-09")
+    assert fetcher.fetch_account(account, rule) == 0
+
+
+def test_partial_download_is_not_counted_or_skipped_by_cursor(tmp_path) -> None:
+    fetcher = build_fetcher(run_options={"account": "alex", "filter": "telemost"})
+    fetcher.data_dir = tmp_path
+    rule = fetcher.run_filters[0]
+    fetcher._connect_imap = lambda *_: LogoutConn()
+    fetcher._search_emails = lambda *_a, **_kw: [(11, b"11"), (12, b"12")]
+    tried = []
+
+    def process(_conn, _uid_bytes, uid, *_a, **_kw):
+        tried.append(uid)
+        return {"imap_uid": uid, "partial": True, "subject": "", "attachments": []}
+
+    fetcher._process_email = process
+    assert fetcher.fetch_account({"name": "alex", "email": "user@example.com"}, rule) == 0
+    assert tried == [11]
+    assert fetcher._get_last_uid("alex", "telemost") == 10
+    assert fetcher.failures == [{"account": "alex", "filter": "telemost", "stage": "fetch"}]
+
+
 def test_branch_subject_matching_normalizes_yo() -> None:
     assert mail_fetch.EmailFetcher._branch_matches_meta(
         {"subject": "Счёт на оплату"},
@@ -718,7 +796,7 @@ def test_utf8_search_applies_both_uid_bounds() -> None:
     result = fetcher._search_emails_by_criteria(conn, [subject], 41, max_uid=50)
 
     assert result == [(44, b"44")]
-    assert conn.search_calls == [("UTF-8", (b"ALL", b"UID", b"1:50", b"SUBJECT"), "Конспект встречи".encode())]
+    assert conn.search_calls == [("UTF-8", (b"ALL", b"SUBJECT"), "Конспект встречи".encode())]
 
 
 def test_empty_uid_window_does_not_query_server() -> None:

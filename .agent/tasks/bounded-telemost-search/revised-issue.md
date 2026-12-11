@@ -31,4 +31,8 @@ Set `conn.literal` to the subject's UTF-8 bytes before issuing plain `SEARCH CHA
 
 ## Verification
 
-Add a regression that fails when the recording is the only result and passes only when both originals are archived and the transcript is present after the ordinary fetch and processor run. Verify repeat retrieval, a truly empty result, and authentication and search failure paths. Recheck the affected path against Yandex IMAP with the original UID boundary in dry-run mode.
+Add a regression that fails when the recording is the only result and passes only when both originals are archived and the transcript is present after the ordinary fetch and processor run. Verify repeat retrieval, a truly empty result, and authentication, search and download failure paths. Recheck the ordinary command on the deployed revision without UID selection, a UID override or manual state changes.
+
+## Recurrence addressed by this PR
+
+The installed pre-fix version disconnected during one `FETCH` per SEARCH result. Resolve the sequence numbers in batches of no more than 100 using ordinary IMAP `FETCH` and reject incomplete or inconsistent mappings. A later recording must not move the saved position of a separately searched summary branch. On a partial download, fail the affected account and stop before advancing past the failed message.
