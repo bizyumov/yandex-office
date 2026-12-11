@@ -748,8 +748,17 @@ class EmailFetcher:
 
         if self._criteria_has_nonascii(criteria):
             encoded = [value.encode("utf-8") for value in criteria]
-            # Yandex can return an empty success for the same UTF-8 criteria without ALL.
-            typ, data = conn.search("UTF-8", b"ALL", *encoded)
+            # Keep ALL for the tested Yandex search path. In IMAP4rev1 a
+            # quoted string is 7-bit; send a non-ASCII SUBJECT as a literal.
+            subject = criteria[-1]
+            if subject.startswith('SUBJECT "') and subject.endswith('"') and not subject.isascii():
+                conn.literal = subject[len('SUBJECT "'):-1].encode("utf-8")
+                try:
+                    typ, data = conn.search("UTF-8", b"ALL", *encoded[:-1], b"SUBJECT")
+                finally:
+                    conn.literal = None
+            else:
+                typ, data = conn.search("UTF-8", b"ALL", *encoded)
             uids: list[bytes] = []
             for sequence_id in self._search_numbers(typ, data, "SEARCH"):
                 fetch_status, response = conn.fetch(sequence_id, "(UID)")

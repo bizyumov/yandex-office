@@ -61,9 +61,11 @@ class SearchConn:
         self.sequence_uids = sequence_uids or {}
         self.uid_calls = []
         self.search_calls = []
+        self.literal = None
 
     def search(self, charset, *args):
-        self.search_calls.append((charset, args))
+        self.search_calls.append((charset, args, self.literal))
+        self.literal = None
         return "OK", [b" ".join(self.sequence_uids)]
 
     def fetch(self, sequence, query):
@@ -547,11 +549,14 @@ def test_telemost_fetch_and_archive_survive_search_omission_without_all(tmp_path
         messages[str(uid).encode()] = msg.as_bytes()
 
     class Mailbox(LogoutConn):
+        literal = None
+
         def search(self, charset, *criteria):
             assert charset == "UTF-8"
-            if recording_subject.encode() in criteria[-1]:
+            literal, self.literal = self.literal, None
+            if recording_subject.encode() in (literal or criteria[-1]):
                 return "OK", [b"2"]
-            return "OK", [b"1" if b"ALL" in criteria else b""]
+            return "OK", [b"1" if (criteria == (b"ALL", b"SUBJECT") and literal == summary_subject.encode()) else b""]
 
         def fetch(self, sequence, query):
             assert query == "(UID)"
@@ -669,7 +674,7 @@ def test_utf8_search_adds_all_and_maps_sequence_numbers_to_uids() -> None:
 
     assert result == [(41, b"41"), (44, b"44")]
     assert conn.search_calls == [
-        ("UTF-8", (b"ALL", 'FROM "Мария"'.encode())),
+        ("UTF-8", (b"ALL", 'FROM "Мария"'.encode()), None),
     ]
     assert conn.uid_calls == []
 
@@ -687,8 +692,9 @@ def test_search_emails_normalizes_yo_in_subject_for_yandex_imap() -> None:
             (
                 b"ALL",
                 b'FROM "service.example"',
-                'SUBJECT "Счет на оплату"'.encode("utf-8"),
+                b"SUBJECT",
             ),
+            "Счет на оплату".encode("utf-8"),
         )
     ]
 
@@ -712,7 +718,7 @@ def test_utf8_search_applies_both_uid_bounds() -> None:
     result = fetcher._search_emails_by_criteria(conn, [subject], 41, max_uid=50)
 
     assert result == [(44, b"44")]
-    assert conn.search_calls == [("UTF-8", (b"ALL", b"UID", b"1:50", subject.encode()))]
+    assert conn.search_calls == [("UTF-8", (b"ALL", b"UID", b"1:50", b"SUBJECT"), "Конспект встречи".encode())]
 
 
 def test_empty_uid_window_does_not_query_server() -> None:

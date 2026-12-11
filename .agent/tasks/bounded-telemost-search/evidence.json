@@ -1,7 +1,7 @@
 {
   "issue": 76,
   "criteria": {"AC1": "PASS", "AC2": "PASS", "AC3": "PASS", "AC4": "PASS"},
-  "utf8_search": "SEARCH CHARSET UTF-8 ALL ...; FETCH (UID)",
+  "utf8_search": "SEARCH CHARSET UTF-8 ALL SUBJECT with a UTF-8 literal",
   "synthetic_reproduction": {"old_found": 1, "expected": 2, "fixed_found": 2, "repeat_found": 0},
   "focused_pytest": {"passed": 76},
   "regression_suite": {"passed": 215, "failed": 0, "warnings": 1},

@@ -5,7 +5,7 @@ Incremental Telemost retrieval can return a recording notice but miss the transc
 ## Steps to Reproduce
 
 1. In a test mailbox, store a Telemost summary email with a transcript attachment and a recording notice for the same meeting. Configure `telemost` with the Cyrillic subject branches `Конспект встречи` and `Запись встречи`, with the cursor below both UIDs.
-2. Reproduce the observed IMAP behavior with a server fixture: a UTF-8 search for the summary subject returns `OK` with an empty result without `ALL`; the same search with `ALL` returns the summary's message sequence number. The recording search returns the notice.
+2. Use a server fixture that returns the recording notice but loses the summary when its Cyrillic subject is sent as a quoted argument. The fixture returns the summary when the client sends `SEARCH CHARSET UTF-8 ALL SUBJECT` with the subject as a literal.
 3. Run `python3 mail/scripts/fetch_emails.py --account <alias> --filter telemost`, then `python3 telemost/scripts/process_meeting.py`. Separately, repeat with an IMAP authentication rejection or an interrupted search.
 
 ## Expected Behavior
@@ -23,11 +23,11 @@ Only the recording notice reaches the processor. A connection or search error ca
 
 ## Diagnosis
 
-In one live IMAP session, `SEARCH CHARSET UTF-8 SUBJECT …` returned `OK` with an empty list. `SEARCH CHARSET UTF-8 ALL SUBJECT …`, with the same subject, returned the missing message's sequence number. A separate `FETCH ... (UID)` confirmed its UID. The omission therefore happened before sequence-to-UID conversion, attachment extraction and meeting processing. Repeating the filter from the original cursor reproduced it. The server's internal cause is unknown. Independently, the CLI logs connection/search failures but returns a count of zero in those paths.
+The original client sends raw UTF-8 between quotes. [IMAP4rev1 §4.3](https://www.rfc-editor.org/rfc/rfc3501.html#section-4.3) restricts quoted strings to 7-bit characters; the byte-counted literal carries the UTF-8 bytes. `CHARSET UTF-8` identifies the encoding, but does not change the quoted-string grammar. During the incident, the unbounded search returned an empty success before any message fetch; adding `ALL` made it return the missing sequence number in the same session. A later live check also returned the expected match using a literal. This does not establish the server's internal cause. Independently, the CLI logs connection/search failures but returns a count of zero in those paths.
 
 ## Proposed Solution
 
-Add `ALL` to the existing `SEARCH CHARSET UTF-8` command for non-ASCII criteria and keep the existing `FETCH ... (UID)` mapping and local cursor checks. Do not replace this path with `UID SEARCH` or introduce a new server-side UID window. Leave ASCII search and filter predicates unchanged. Include account/filter/stage failure entries in the JSON report and return nonzero for failed connections or searches without aborting checks of the other accounts.
+Set `conn.literal` to the subject's UTF-8 bytes before issuing plain `SEARCH CHARSET UTF-8 ALL SUBJECT`, keeping any other predicates. `imaplib` sends the literal length and waits for continuation before sending the bytes. Do not use `UID SEARCH`, a new server-side UID window, or a retry by UID as the search fix. Preserve existing message bookkeeping and ASCII search. Include account/filter/stage failure entries in the JSON report and return nonzero for failed connections or searches without aborting checks of the other accounts.
 
 ## Verification
 
