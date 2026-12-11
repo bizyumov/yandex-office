@@ -728,6 +728,8 @@ def test_utf8_search_resolves_large_result_in_bounded_sequence_sets() -> None:
     [b"1 (UID 41 UID 42)", b"3 (UID 44)"],
     [b"1 (FLAGS (UID 41))", b"3 (UID 44)"],
     [b'1 (ENVELOPE (NIL "inside (quoted) UID 41 text" NIL NIL NIL NIL NIL NIL NIL NIL))', b"3 (UID 44)"],
+    [b'1 (UID 42"junk" NIL)', b"3 (UID 44)"],
+    [b'1 (FLAGS (\\Seen)UID 42)', b"3 (UID 44)"],
 ])
 def test_utf8_search_rejects_incomplete_or_inconsistent_mapping(reply) -> None:
     class Mailbox(SearchConn):

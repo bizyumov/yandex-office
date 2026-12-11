@@ -672,13 +672,16 @@ class EmailFetcher:
         """Read UID from outer FETCH name/value pairs, never from their contents."""
         fields: list[bytes] = []
         depth = 0
-        for token in re.findall(rb'"(?:\\.|[^"\\])*"|[()]|[^ ()"]+|"', attributes):
+        for match in re.finditer(rb'"(?:\\.|[^"\\])*"|[()]|[^ ()"]+|"', attributes):
+            token = match[0]
             if token == b'"' or (token == b")" and depth == 0):
                 raise imaplib.IMAP4.error("FETCH returned malformed attributes")
             if token == b")":
                 depth -= 1
                 continue
             if depth == 0:
+                if fields and attributes[match.start() - 1:match.start()] != b" ":
+                    raise imaplib.IMAP4.error("FETCH attributes are not separated by a space")
                 fields.append(token)
             if token == b"(":
                 depth += 1
