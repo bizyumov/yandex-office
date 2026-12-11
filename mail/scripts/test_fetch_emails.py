@@ -725,6 +725,8 @@ def test_utf8_search_resolves_large_result_in_bounded_sequence_sets() -> None:
     [b"1 (UID 41)"],
     [b"1 (UID 41)", b"1 (UID 42)", b"3 (UID 44)"],
     [b"1 (UID 41)", b"3 (UID 41)"],
+    [b"1 (UID 41 UID 42)", b"3 (UID 44)"],
+    [b"1 (FLAGS (UID 41))", b"3 (UID 44)"],
 ])
 def test_utf8_search_rejects_incomplete_or_inconsistent_mapping(reply) -> None:
     class Mailbox(SearchConn):
@@ -774,6 +776,51 @@ def test_partial_download_is_not_counted_or_skipped_by_cursor(tmp_path) -> None:
     assert fetcher.fetch_account({"name": "alex", "email": "user@example.com"}, rule) == 0
     assert tried == [11]
     assert fetcher._get_last_uid("alex", "telemost") == 10
+    assert fetcher.failures == [{"account": "alex", "filter": "telemost", "stage": "fetch"}]
+
+
+def test_failed_new_subject_backfill_remains_eligible_on_retry(tmp_path) -> None:
+    summary, recording = "Конспект встречи", "Запись встречи"
+    fetcher = build_fetcher(filters={"telemost": {"any": [{"subject": summary}, {"subject": recording}]}},
+                            run_options={"account": "alex", "filter": "telemost"})
+    fetcher.data_dir = tmp_path
+    rule = fetcher.run_filters[0]
+    summary_key, recording_key = [branch["branch_key"] for branch in rule["any"]]
+    state = fetcher.state["filters"]["telemost"]["accounts"]["alex"]
+    state.update({recording_key: 12, "last_uid": 12})
+    fetcher._connect_imap = lambda *_: LogoutConn()
+    fetcher._search_emails = lambda _conn, _sender, floor, *, subject, **_kw: (
+        [(11, b"11")] if subject == summary and floor < 11 else []
+    )
+    retried = []
+
+    def process(_conn, _number, uid, *_a, **_kw):
+        retried.append(uid)
+        return {"imap_uid": uid, "partial": len(retried) == 1, "subject": summary, "attachments": []}
+
+    fetcher._process_email = process
+    account = {"name": "alex", "email": "user@example.com"}
+    assert fetcher.fetch_account(account, rule) == 0
+    assert fetcher.fetch_account(account, rule) == 1
+    assert retried == [11, 11]
+    assert state[summary_key] == 11
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_rejected_fetch_never_consumes_status_text_as_email(tmp_path, fake_imap_auth, dry_run) -> None:
+    class Mailbox(LogoutConn):
+        def uid(self, command, *args):
+            assert command == "FETCH"
+            return "NO", [b"Unavailable: message could not be fetched"]
+
+    fetcher = build_fetcher(run_options={"account": "alex", "filter": "telemost"})
+    fetcher.data_dir = tmp_path
+    fetcher._connect_imap = lambda *_: Mailbox()
+    fetcher._search_emails = lambda *_a, **_kw: [(11, b"11")]
+    account = {"name": "alex", "email": "user@example.com"}
+    assert fetcher.fetch_account(account, fetcher.run_filters[0], dry_run=dry_run) == 0
+    assert fetcher._get_last_uid("alex", "telemost") == 10
+    assert not fetcher.downloaded
     assert fetcher.failures == [{"account": "alex", "filter": "telemost", "stage": "fetch"}]
 
 

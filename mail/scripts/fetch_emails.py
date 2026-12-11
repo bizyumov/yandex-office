@@ -686,13 +686,20 @@ class EmailFetcher:
                 if not isinstance(header, bytes):
                     continue
                 sequence = re.match(rb"([1-9][0-9]*) \(", header)
-                uid = re.search(rb"[( ]UID ([1-9][0-9]*)(?=[ )])", header, re.IGNORECASE)
-                if not sequence or not uid or sequence[1] not in expected:
+                if not sequence or sequence[1] not in expected or not header.endswith(b")"):
+                    continue
+                # Ignore nested values such as FLAGS, where UID can be a keyword.
+                attributes = re.sub(rb"\([^()]*\)", b"", header[sequence.end():-1])
+                matches = re.findall(rb"(?:^| )UID(?: +([^ ]+))?(?= |$)", attributes, re.IGNORECASE)
+                if not matches:
                     continue  # Unsolicited FETCH updates need not contain a UID.
-                if sequence[1] in uids or uid[1] in seen_uids:
+                if len(matches) != 1 or not re.fullmatch(rb"[1-9][0-9]*", matches[0]):
+                    raise imaplib.IMAP4.error("FETCH returned an invalid UID attribute")
+                uid = matches[0]
+                if sequence[1] in uids or uid in seen_uids:
                     raise imaplib.IMAP4.error("FETCH returned an inconsistent sequence-to-UID mapping")
-                uids[sequence[1]] = uid[1]
-                seen_uids.add(uid[1])
+                uids[sequence[1]] = uid
+                seen_uids.add(uid)
             if expected.difference(uids):
                 raise imaplib.IMAP4.error("FETCH omitted a requested search match")
         return [uids[sequence] for sequence in sequences]
@@ -851,7 +858,10 @@ class EmailFetcher:
     ):
         """Fetch message data through the shared auth-dispatched IMAP boundary."""
 
-        return conn.uid("FETCH", uid_bytes, query)
+        status, response = conn.uid("FETCH", uid_bytes, query)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"Message FETCH returned {status}")
+        return status, response
 
     def _process_email(
         self,
@@ -1069,6 +1079,7 @@ class EmailFetcher:
             for branch in any_branches or ()
         )
         branch_last_uids: dict[str, int] = {}
+        missing_keys: set[str] = set()
         single_uid = self.run_options.get("uid")
         if single_uid is not None:
             matching = [(single_uid, str(single_uid).encode("ascii"), None)]
@@ -1152,7 +1163,6 @@ class EmailFetcher:
                             matching_by_uid[uid] = (uid, uid_bytes, None)
 
                 try:
-                    missing_keys = set()
                     if missing_branches and self.run_options.get("from_uid") is None:
                         missing_keys = {str(branch["branch_key"]) for branch in missing_branches}
                         if high_water_uid > 0:
@@ -1168,11 +1178,6 @@ class EmailFetcher:
                         max_uid=None,
                         update_keys=all_branch_keys,
                     )
-                    if missing_keys and persist_state:
-                        for branch_key in missing_keys:
-                            account_state[branch_key] = None
-                            branch_state[branch_key] = None
-                        self._save_state()
                 except Exception as exc:
                     logger.error(
                         "IMAP search failed: "
@@ -1222,6 +1227,7 @@ class EmailFetcher:
                     self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
+        capped = max_messages is not None and len(matching) > max_messages
         if max_messages is not None:
             matching = matching[:max_messages]
             logger.info(f"Found {len(matching)} new emails (capped by --num)")
@@ -1318,8 +1324,6 @@ class EmailFetcher:
                             if self._branch_matches_meta(branch, meta):
                                 next_uid = max(uid, previous_uid) if isinstance(previous_uid, int) else uid
                                 account_state[key] = branch_state[key] = next_uid
-                            elif not isinstance(previous_uid, int):
-                                account_state[key] = branch_state[key] = None
                     if not has_saved_subject_cursor or uid >= self._get_last_uid(account_name, filter_name):
                         self._update_last_uid(account_name, filter_name, uid)
                         self._update_last_received_date(account_name, filter_name, meta.get("timestamp"))
@@ -1338,6 +1342,13 @@ class EmailFetcher:
             # Throttle between iterations (except after the last message).
             if idx < len(matching) - 1 and sleep_seconds > 0:
                 time.sleep(sleep_seconds)
+
+        # A failed or capped pass must not mark an unconsumed backfill complete.
+        uninitialized_keys = missing_keys.difference(account_state)
+        if persist_state and not capped and uninitialized_keys:
+            for key in uninitialized_keys:
+                account_state[key] = None
+            self._save_state()
 
         self._logout_imap(conn)
         logger.info("Disconnected")

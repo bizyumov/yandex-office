@@ -3,6 +3,7 @@
   "criteria": {"AC1": "PASS", "AC2": "PASS", "AC3": "PASS", "AC4": "DEPLOYED_VERIFICATION_PENDING", "AC5": "PASS", "AC6": "PASS"},
   "utf8_search": "SEARCH CHARSET UTF-8 ALL SUBJECT with a UTF-8 literal",
   "synthetic_reproduction": {"old_found": 1, "expected": 2, "fixed_found": 2, "repeat_found": 0},
-  "regression_suite": {"passed": 221, "failed": 0, "warnings": 1},
+  "regression_suite": {"passed": 226, "failed": 0, "warnings": 1},
+  "independent_review_regressions": {"red_before_correction": 5, "focused_after_correction": 8},
   "candidate_live_read_only": {"missed_summary_found_using_saved_filter_state": true, "explicit_uid_selection": false, "cursor_override": false}
 }
