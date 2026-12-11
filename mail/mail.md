@@ -179,7 +179,7 @@ Persistence rules:
 
 - `--dry-run` never writes state.
 - Read `failures` before interpreting a zero count. Each failed connection or search adds an entry with `account`, `filter` and `stage` (`connect` or `search`). The CLI still processes the other selected accounts, prints the JSON report and exits with status `1` when this list is nonempty. An empty successful search is not a failure.
-- UTF-8 search criteria use IMAP UID search with an explicit UID window. The fetcher also checks the returned UIDs against the cursor locally.
+- UTF-8 searches add `ALL` to the IMAP search and map its sequence numbers to UIDs before checking the local cursor. The filter predicates are unchanged.
 - `--from-uid` is always treated as non-persistent.
 - `--uid` is always treated as non-persistent.
 - Raw CLI filter overrides used without `--filter` are treated as ad-hoc runs and do not advance persistent cursors.

@@ -748,17 +748,30 @@ class EmailFetcher:
 
         if self._criteria_has_nonascii(criteria):
             encoded = [value.encode("utf-8") for value in criteria]
-            typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", *encoded)
-        else:
-            typ, data = conn.uid("SEARCH", None, *criteria)
+            # Yandex can return an empty success for the same UTF-8 criteria without ALL.
+            typ, data = conn.search("UTF-8", b"ALL", *encoded)
+            uids: list[bytes] = []
+            for sequence_id in self._search_numbers(typ, data, "SEARCH"):
+                fetch_status, response = conn.fetch(sequence_id, "(UID)")
+                uid = self._extract_uid(response)
+                if fetch_status != "OK" or not uid:
+                    raise imaplib.IMAP4.error("FETCH returned no valid UID for a search match")
+                uids.append(str(uid).encode("ascii"))
+            return uids
+
+        typ, data = conn.uid("SEARCH", None, *criteria)
+        return self._search_numbers(typ, data, "UID SEARCH")
+
+    @staticmethod
+    def _search_numbers(typ: str, data: list[bytes], command: str) -> list[bytes]:
         if typ != "OK":
-            raise imaplib.IMAP4.error(f"UID SEARCH returned {typ}")
+            raise imaplib.IMAP4.error(f"{command} returned {typ}")
         if not data or not all(isinstance(part, bytes) for part in data):
-            raise imaplib.IMAP4.error("UID SEARCH returned no valid result")
-        uids = [uid for part in data for uid in part.split()]
-        if any(not uid.isdigit() or int(uid) == 0 for uid in uids):
-            raise imaplib.IMAP4.error("UID SEARCH returned an invalid UID")
-        return uids
+            raise imaplib.IMAP4.error(f"{command} returned no valid result")
+        numbers = [number for part in data for number in part.split()]
+        if any(not number.isdigit() or int(number) == 0 for number in numbers):
+            raise imaplib.IMAP4.error(f"{command} returned an invalid message number")
+        return numbers
 
     def _search_emails_by_criteria(
         self,
@@ -772,10 +785,8 @@ class EmailFetcher:
         search_criteria = list(criteria)
         if max_uid is not None and max_uid <= last_uid:
             return []
-        if max_uid is not None or self._criteria_has_nonascii(criteria):
-            # Yandex can silently omit matches on an unbounded UTF-8 search.
-            upper = "*" if max_uid is None else str(max_uid)
-            search_criteria = ["UID", f"{max(1, last_uid + 1)}:{upper}", *search_criteria]
+        if max_uid is not None:
+            search_criteria = ["UID", f"1:{max_uid}", *search_criteria]
 
         result = []
         for uid_bytes in self._search_uids(conn, search_criteria):
@@ -797,7 +808,6 @@ class EmailFetcher:
         subject: str | None = None,
         since: str | None = None,
         before: str | None = None,
-        max_uid: int | None = None,
         ctx: YandexApiContext | None = None,
     ) -> list[tuple[int, bytes]]:
         """Search for new emails matching the current filter after last_uid."""
@@ -819,7 +829,7 @@ class EmailFetcher:
         if not criteria:
             return []
 
-        return self._search_emails_by_criteria(conn, criteria, last_uid, max_uid=max_uid)
+        return self._search_emails_by_criteria(conn, criteria, last_uid)
 
     @yandex_api_method("mail.imap.fetch", one_of=["mail:imap_full", "mail:imap_ro"])
     def _fetch_message_data(
@@ -1107,7 +1117,6 @@ class EmailFetcher:
                                 subject=branch.get("subject"),
                                 since=branch.get("since_date"),
                                 before=branch.get("before_date"),
-                                max_uid=max_uid,
                                 ctx=api_ctx,
                             )
                             for uid, uid_bytes in branch_matches:

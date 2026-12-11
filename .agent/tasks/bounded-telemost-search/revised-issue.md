@@ -5,7 +5,7 @@ Incremental Telemost retrieval can return a recording notice but miss the transc
 ## Steps to Reproduce
 
 1. In a test mailbox, store a Telemost summary email with a transcript attachment and a recording notice for the same meeting. Configure `telemost` with the Cyrillic subject branches `Конспект встречи` and `Запись встречи`, with the cursor below both UIDs.
-2. Reproduce the observed IMAP behavior with a server fixture: an unbounded UTF-8 search for the summary subject returns `OK` with an empty result; the same subject search with a UID range returns the summary UID. The recording search returns the notice.
+2. Reproduce the observed IMAP behavior with a server fixture: a UTF-8 search for the summary subject returns `OK` with an empty result without `ALL`; the same search with `ALL` returns the summary's message sequence number. The recording search returns the notice.
 3. Run `python3 mail/scripts/fetch_emails.py --account <alias> --filter telemost`, then `python3 telemost/scripts/process_meeting.py`. Separately, repeat with an IMAP authentication rejection or an interrupted search.
 
 ## Expected Behavior
@@ -23,11 +23,11 @@ Only the recording notice reaches the processor. A connection or search error ca
 
 ## Diagnosis
 
-In one live IMAP session, `SEARCH CHARSET UTF-8 SUBJECT …` returned `OK` with an empty list. Adding a UID range returned the matching message without changing the subject; `UID FETCH` confirmed the message existed. The omission therefore happened before sequence-to-UID conversion, attachment extraction and meeting processing. Repeating the filter from the original cursor reproduced it. The server's internal cause is unknown. Independently, the CLI logs connection/search failures but returns a count of zero in those paths.
+In one live IMAP session, `SEARCH CHARSET UTF-8 SUBJECT …` returned `OK` with an empty list. `SEARCH CHARSET UTF-8 ALL SUBJECT …`, with the same subject, returned the missing message's sequence number. A separate `FETCH ... (UID)` confirmed its UID. The omission therefore happened before sequence-to-UID conversion, attachment extraction and meeting processing. Repeating the filter from the original cursor reproduced it. The server's internal cause is unknown. Independently, the CLI logs connection/search failures but returns a count of zero in those paths.
 
 ## Proposed Solution
 
-Pass the cursor range to the server and use `UID SEARCH CHARSET UTF-8` for non-ASCII criteria. Keep local bounds validation, including the case where a range ending in `*` returns the last UID even though the cursor is already at the mailbox tail. Preserve existing filter predicates and cursor semantics. Include account/filter/stage failure entries in the JSON report and return nonzero for failed connections or searches, without aborting checks of the other accounts.
+Add `ALL` to the existing `SEARCH CHARSET UTF-8` command for non-ASCII criteria and keep the existing `FETCH ... (UID)` mapping and local cursor checks. Do not replace this path with `UID SEARCH` or introduce a new server-side UID window. Leave ASCII search and filter predicates unchanged. Include account/filter/stage failure entries in the JSON report and return nonzero for failed connections or searches without aborting checks of the other accounts.
 
 ## Verification
 

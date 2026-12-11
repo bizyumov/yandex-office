@@ -56,9 +56,19 @@ class HeaderConn:
 
 
 class SearchConn:
-    def __init__(self, *, uid_result: bytes = b""):
+    def __init__(self, *, uid_result: bytes = b"", sequence_uids=None):
         self.uid_result = uid_result
+        self.sequence_uids = sequence_uids or {}
         self.uid_calls = []
+        self.search_calls = []
+
+    def search(self, charset, *args):
+        self.search_calls.append((charset, args))
+        return "OK", [b" ".join(self.sequence_uids)]
+
+    def fetch(self, sequence, query):
+        assert query == "(UID)"
+        return "OK", [sequence + b" (UID " + self.sequence_uids[sequence] + b")"]
 
     def uid(self, command, *args):
         self.uid_calls.append((command, args))
@@ -509,7 +519,7 @@ def fake_imap_auth(monkeypatch):
     monkeypatch.setattr(api, "_dispatch_yandex_api", lambda invoke, auth, ctx: invoke(ctx))
 
 
-def test_telemost_fetch_and_archive_survive_unbounded_search_omission(tmp_path, monkeypatch, capsys, fake_imap_auth):
+def test_telemost_fetch_and_archive_survive_search_omission_without_all(tmp_path, monkeypatch, capsys, fake_imap_auth):
     from types import SimpleNamespace
 
     process_meeting = import_module("telemost.scripts.process_meeting")
@@ -539,20 +549,15 @@ def test_telemost_fetch_and_archive_survive_unbounded_search_omission(tmp_path, 
     class Mailbox(LogoutConn):
         def search(self, charset, *criteria):
             assert charset == "UTF-8"
-            return "OK", [b"2" if recording_subject.encode() in criteria[-1] else b""]
+            if recording_subject.encode() in criteria[-1]:
+                return "OK", [b"2"]
+            return "OK", [b"1" if b"ALL" in criteria else b""]
 
         def fetch(self, sequence, query):
-            assert (sequence, query) == (b"2", "(UID)")
-            return "OK", [b"2 (UID 12)"]
+            assert query == "(UID)"
+            return "OK", [{b"1": b"1 (UID 11)", b"2": b"2 (UID 12)"}[sequence]]
 
         def uid(self, command, *args):
-            if command == "SEARCH":
-                charset, encoding, uid_key, uid_range, subject = args
-                assert (charset, encoding, uid_key) == ("CHARSET", "UTF-8", b"UID")
-                uid = b"11" if summary_subject.encode() in subject else b"12"
-                lower = int(uid_range.split(b":")[0])
-                # n:* can include the last message even when n exceeds it.
-                return "OK", [uid if int(uid) >= lower or uid == b"12" else b""]
             assert command == "FETCH"
             return "OK", [(b"message", messages[args[0]])]
 
@@ -656,30 +661,31 @@ def test_search_emails_uses_ascii_uid_search() -> None:
     ]
 
 
-def test_search_emails_requests_uids_directly_in_utf8() -> None:
+def test_utf8_search_adds_all_and_maps_sequence_numbers_to_uids() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(uid_result=b"41 44")
+    conn = SearchConn(sequence_uids={b"1": b"41", b"3": b"44"})
 
     result = fetcher._search_emails(conn, "Мария", 40)
 
     assert result == [(41, b"41"), (44, b"44")]
-    assert conn.uid_calls == [
-        ("SEARCH", ("CHARSET", "UTF-8", b"UID", b"41:*", 'FROM "Мария"'.encode())),
+    assert conn.search_calls == [
+        ("UTF-8", (b"ALL", 'FROM "Мария"'.encode())),
     ]
+    assert conn.uid_calls == []
 
 
 def test_search_emails_normalizes_yo_in_subject_for_yandex_imap() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(uid_result=b"41")
+    conn = SearchConn(sequence_uids={b"1": b"41"})
 
     result = fetcher._search_emails(conn, "service.example", 40, subject="Счёт на оплату")
 
     assert result == [(41, b"41")]
-    assert conn.uid_calls == [
+    assert conn.search_calls == [
         (
-            "SEARCH",
+            "UTF-8",
             (
-                "CHARSET", "UTF-8", b"UID", b"41:*",
+                b"ALL",
                 b'FROM "service.example"',
                 'SUBJECT "Счет на оплату"'.encode("utf-8"),
             ),
@@ -700,13 +706,13 @@ def test_branch_subject_matching_normalizes_yo() -> None:
 
 def test_utf8_search_applies_both_uid_bounds() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(uid_result=b"41 44 51")
+    conn = SearchConn(sequence_uids={b"1": b"41", b"2": b"44", b"3": b"51"})
     subject = 'SUBJECT "Конспект встречи"'
 
     result = fetcher._search_emails_by_criteria(conn, [subject], 41, max_uid=50)
 
     assert result == [(44, b"44")]
-    assert conn.uid_calls == [("SEARCH", ("CHARSET", "UTF-8", b"UID", b"42:50", subject.encode()))]
+    assert conn.search_calls == [("UTF-8", (b"ALL", b"UID", b"1:50", subject.encode()))]
 
 
 def test_empty_uid_window_does_not_query_server() -> None:
@@ -714,7 +720,7 @@ def test_empty_uid_window_does_not_query_server() -> None:
     conn = SearchConn()
 
     assert fetcher._search_emails_by_criteria(conn, ['SUBJECT "Конспект встречи"'], 50, max_uid=50) == []
-    assert conn.uid_calls == []
+    assert conn.search_calls == []
 
 
 def test_fetch_account_dry_run_collects_headers(monkeypatch) -> None:
