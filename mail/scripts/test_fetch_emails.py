@@ -727,6 +727,7 @@ def test_utf8_search_resolves_large_result_in_bounded_sequence_sets() -> None:
     [b"1 (UID 41)", b"3 (UID 41)"],
     [b"1 (UID 41 UID 42)", b"3 (UID 44)"],
     [b"1 (FLAGS (UID 41))", b"3 (UID 44)"],
+    [b'1 (ENVELOPE (NIL "inside (quoted) UID 41 text" NIL NIL NIL NIL NIL NIL NIL NIL))', b"3 (UID 44)"],
 ])
 def test_utf8_search_rejects_incomplete_or_inconsistent_mapping(reply) -> None:
     class Mailbox(SearchConn):
@@ -736,6 +737,18 @@ def test_utf8_search_rejects_incomplete_or_inconsistent_mapping(reply) -> None:
     conn = Mailbox(sequence_uids={b"1": b"41", b"3": b"44"})
     with pytest.raises(mail_fetch.imaplib.IMAP4.error):
         build_fetcher()._search_emails(conn, None, 40, subject="Конспект встречи")
+
+
+def test_fetch_sequence_mapping_ignores_nested_and_quoted_values() -> None:
+    class Mailbox(SearchConn):
+        def fetch(self, sequence, query):
+            return "OK", [
+                b'1 (ENVELOPE (NIL "quoted \\"text\\" UID 41 here" NIL (("n" NIL "m" "h")) NIL NIL NIL NIL NIL NIL) UID 42)',
+                b'3 (FLAGS (UID 41) UID 44)',
+            ]
+
+    conn = Mailbox(sequence_uids={b"1": b"42", b"3": b"44"})
+    assert build_fetcher()._search_emails(conn, None, 40, subject="Конспект встречи") == [(42, b"42"), (44, b"44")]
 
 
 def test_telemost_lagging_subject_branch_is_not_hidden_by_newer_recording(tmp_path) -> None:

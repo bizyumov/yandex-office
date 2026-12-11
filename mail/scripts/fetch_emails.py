@@ -668,7 +668,31 @@ class EmailFetcher:
         return any(not value.isascii() for value in criteria)
 
     @staticmethod
-    def _fetch_sequence_uids(conn, sequences: list[bytes]) -> list[bytes]:
+    def _fetch_uid_attribute(attributes: bytes) -> bytes | None:
+        """Read UID from outer FETCH name/value pairs, never from their contents."""
+        fields: list[bytes] = []
+        depth = 0
+        for token in re.findall(rb'"(?:\\.|[^"\\])*"|[()]|[^ ()"]+|"', attributes):
+            if token == b'"' or (token == b")" and depth == 0):
+                raise imaplib.IMAP4.error("FETCH returned malformed attributes")
+            if token == b")":
+                depth -= 1
+                continue
+            if depth == 0:
+                fields.append(token)
+            if token == b"(":
+                depth += 1
+        if depth or len(fields) % 2:
+            raise imaplib.IMAP4.error("FETCH returned malformed attributes")
+        matches = [value for key, value in zip(fields[::2], fields[1::2]) if key.upper() == b"UID"]
+        if not matches:
+            return None
+        if len(matches) != 1 or not re.fullmatch(rb"[1-9][0-9]*", matches[0]):
+            raise imaplib.IMAP4.error("FETCH returned an invalid UID attribute")
+        return matches[0]
+
+    @classmethod
+    def _fetch_sequence_uids(cls, conn, sequences: list[bytes]) -> list[bytes]:
         """Resolve SEARCH results with bounded sequence sets, not UID SEARCH."""
         uids: dict[bytes, bytes] = {}
         seen_uids: set[bytes] = set()
@@ -688,14 +712,9 @@ class EmailFetcher:
                 sequence = re.match(rb"([1-9][0-9]*) \(", header)
                 if not sequence or sequence[1] not in expected or not header.endswith(b")"):
                     continue
-                # Ignore nested values such as FLAGS, where UID can be a keyword.
-                attributes = re.sub(rb"\([^()]*\)", b"", header[sequence.end():-1])
-                matches = re.findall(rb"(?:^| )UID(?: +([^ ]+))?(?= |$)", attributes, re.IGNORECASE)
-                if not matches:
+                uid = cls._fetch_uid_attribute(header[sequence.end():-1])
+                if uid is None:
                     continue  # Unsolicited FETCH updates need not contain a UID.
-                if len(matches) != 1 or not re.fullmatch(rb"[1-9][0-9]*", matches[0]):
-                    raise imaplib.IMAP4.error("FETCH returned an invalid UID attribute")
-                uid = matches[0]
                 if sequence[1] in uids or uid in seen_uids:
                     raise imaplib.IMAP4.error("FETCH returned an inconsistent sequence-to-UID mapping")
                 uids[sequence[1]] = uid
