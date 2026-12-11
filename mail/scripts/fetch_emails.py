@@ -94,6 +94,7 @@ class EmailFetcher:
         self.downloaded: list[dict[str, Any]] = []
         self.account_counts: dict[str, int] = {}
         self.filter_counts: dict[str, int] = {}
+        self.failures: list[dict[str, str]] = []
         self.run_options = {
             "filter": self._clean_value(filter_name),
             "sender": self._clean_value(sender),
@@ -747,23 +748,17 @@ class EmailFetcher:
 
         if self._criteria_has_nonascii(criteria):
             encoded = [value.encode("utf-8") for value in criteria]
-            typ, data = conn.search("UTF-8", *encoded)
-            if typ != "OK" or not data or not data[0]:
-                return []
-
-            uid_bytes: list[bytes] = []
-            for sequence_id in data[0].split():
-                _, fetch_response = conn.fetch(sequence_id, "(UID)")
-                uid = self._extract_uid(fetch_response)
-                if uid is None:
-                    continue
-                uid_bytes.append(str(uid).encode("ascii"))
-            return uid_bytes
-
-        typ, uid_data = conn.uid("SEARCH", None, *criteria)
-        if typ != "OK" or not uid_data or not uid_data[0]:
-            return []
-        return list(uid_data[0].split())
+            typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", *encoded)
+        else:
+            typ, data = conn.uid("SEARCH", None, *criteria)
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"UID SEARCH returned {typ}")
+        if not data or not all(isinstance(part, bytes) for part in data):
+            raise imaplib.IMAP4.error("UID SEARCH returned no valid result")
+        uids = [uid for part in data for uid in part.split()]
+        if any(not uid.isdigit() or int(uid) == 0 for uid in uids):
+            raise imaplib.IMAP4.error("UID SEARCH returned an invalid UID")
+        return uids
 
     def _search_emails_by_criteria(
         self,
@@ -775,10 +770,12 @@ class EmailFetcher:
     ) -> list[tuple[int, bytes]]:
         """Search for emails using pre-built IMAP criteria within UID bounds."""
         search_criteria = list(criteria)
-        if max_uid is not None:
-            if max_uid <= 0:
-                return []
-            search_criteria = ["UID", f"1:{max_uid}", *search_criteria]
+        if max_uid is not None and max_uid <= last_uid:
+            return []
+        if max_uid is not None or self._criteria_has_nonascii(criteria):
+            # Yandex can silently omit matches on an unbounded UTF-8 search.
+            upper = "*" if max_uid is None else str(max_uid)
+            search_criteria = ["UID", f"{max(1, last_uid + 1)}:{upper}", *search_criteria]
 
         result = []
         for uid_bytes in self._search_uids(conn, search_criteria):
@@ -800,6 +797,7 @@ class EmailFetcher:
         subject: str | None = None,
         since: str | None = None,
         before: str | None = None,
+        max_uid: int | None = None,
         ctx: YandexApiContext | None = None,
     ) -> list[tuple[int, bytes]]:
         """Search for new emails matching the current filter after last_uid."""
@@ -821,7 +819,7 @@ class EmailFetcher:
         if not criteria:
             return []
 
-        return self._search_emails_by_criteria(conn, criteria, last_uid)
+        return self._search_emails_by_criteria(conn, criteria, last_uid, max_uid=max_uid)
 
     @yandex_api_method("mail.imap.fetch", one_of=["mail:imap_full", "mail:imap_ro"])
     def _fetch_message_data(
@@ -1036,7 +1034,8 @@ class EmailFetcher:
                 if attempt < 2:
                     time.sleep(2 ** attempt)
         if conn is None:
-            logger.error("All connection attempts failed")
+            logger.error("All connection attempts failed for account=%s filter=%s", account_name, filter_name)
+            self.failures.append({"account": account_name, "filter": filter_name, "stage": "connect"})
             return 0
 
         any_branches = run_filter.get("any") if isinstance(run_filter.get("any"), list) else None
@@ -1108,6 +1107,7 @@ class EmailFetcher:
                                 subject=branch.get("subject"),
                                 since=branch.get("since_date"),
                                 before=branch.get("before_date"),
+                                max_uid=max_uid,
                                 ctx=api_ctx,
                             )
                             for uid, uid_bytes in branch_matches:
@@ -1125,6 +1125,7 @@ class EmailFetcher:
                             matching_by_uid[uid] = (uid, uid_bytes, None)
 
                 try:
+                    missing_keys = set()
                     if missing_branches and self.run_options.get("from_uid") is None:
                         missing_keys = {str(branch["branch_key"]) for branch in missing_branches}
                         if high_water_uid > 0:
@@ -1134,17 +1135,17 @@ class EmailFetcher:
                                 max_uid=high_water_uid,
                                 update_keys=missing_keys,
                             )
-                        if persist_state:
-                            for branch_key in missing_keys:
-                                account_state[branch_key] = None
-                                branch_state[branch_key] = None
-                            self._save_state()
                     add_matches(
                         any_branches,
                         last_uid=high_water_uid,
                         max_uid=None,
                         update_keys=all_branch_keys,
                     )
+                    if missing_keys and persist_state:
+                        for branch_key in missing_keys:
+                            account_state[branch_key] = None
+                            branch_state[branch_key] = None
+                        self._save_state()
                 except Exception as exc:
                     logger.error(
                         "IMAP search failed: "
@@ -1153,7 +1154,7 @@ class EmailFetcher:
                         f"branches={sorted(all_branch_keys)} "
                         f"error={exc}"
                     )
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
                 matching = [matching_by_uid[uid] for uid in sorted(matching_by_uid)]
@@ -1167,7 +1168,7 @@ class EmailFetcher:
                 before = run_filter.get("before_date")
                 if not any([sender, subject, since, before]):
                     logger.error("No mail filter criteria configured for this run")
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
                 try:
@@ -1191,7 +1192,7 @@ class EmailFetcher:
                         "branches=[] "
                         f"error={exc}"
                     )
-                    conn.logout()
+                    self._record_search_failure(conn, account_name, filter_name)
                     return 0
 
         if max_messages is not None:
@@ -1323,6 +1324,13 @@ class EmailFetcher:
         logger.info("Disconnected")
         return fetched_count
 
+    def _record_search_failure(self, conn, account_name: str, filter_name: str) -> None:
+        self.failures.append({"account": account_name, "filter": filter_name, "stage": "search"})
+        try:
+            conn.logout()
+        except (imaplib.IMAP4.error, OSError) as exc:
+            logger.warning("IMAP logout after failed search: %s", exc)
+
     def fetch_all(self, num_messages: int | None = None, dry_run: bool = False) -> list[dict]:
         """Fetch from all selected accounts.
 
@@ -1333,6 +1341,7 @@ class EmailFetcher:
         accounts = self._resolve_accounts()
         self.account_counts = {account["name"]: 0 for account in accounts}
         self.filter_counts = {}
+        self.failures = []
 
         for run_filter in self.run_filters:
             filter_name = run_filter["name"]
@@ -1492,6 +1501,7 @@ def main() -> None:
         "preview_body": bool(args.preview_body) if args.dry_run else False,
         "accounts": fetcher.account_counts,
         "filter_counts": fetcher.filter_counts,
+        "failures": fetcher.failures,
     }
 
     if args.dry_run:
@@ -1511,6 +1521,8 @@ def main() -> None:
             )
 
     print(json.dumps(response, ensure_ascii=False, indent=2))
+    if fetcher.failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

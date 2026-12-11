@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from email.message import EmailMessage
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -55,21 +56,9 @@ class HeaderConn:
 
 
 class SearchConn:
-    def __init__(
-        self,
-        *,
-        uid_result: bytes = b"",
-        search_result: bytes = b"",
-        uid_lookup=None,
-        bytes_only_uid_fetch: bool = False,
-    ):
+    def __init__(self, *, uid_result: bytes = b""):
         self.uid_result = uid_result
-        self.search_result = search_result
-        self.uid_lookup = uid_lookup or {}
-        self.bytes_only_uid_fetch = bytes_only_uid_fetch
         self.uid_calls = []
-        self.search_calls = []
-        self.fetch_calls = []
 
     def uid(self, command, *args):
         self.uid_calls.append((command, args))
@@ -77,16 +66,8 @@ class SearchConn:
             return "OK", [self.uid_result]
         raise AssertionError(f"unexpected uid command: {command}")
 
-    def search(self, charset, *criteria):
-        self.search_calls.append((charset, criteria))
-        return "OK", [self.search_result]
-
-    def fetch(self, sequence_id, query):
-        self.fetch_calls.append((sequence_id, query))
-        uid = self.uid_lookup[sequence_id]
-        if self.bytes_only_uid_fetch:
-            return "OK", [f"{sequence_id.decode()} (UID {uid})".encode("ascii")]
-        return "OK", [(f"{sequence_id.decode()} (UID {uid})".encode("ascii"), b"")]
+    def logout(self):
+        pass
 
 
 class LogoutConn:
@@ -121,6 +102,7 @@ def build_fetcher(
     fetcher.downloaded = []
     fetcher.account_counts = {}
     fetcher.filter_counts = {}
+    fetcher.failures = []
     fetcher.run_options = {
         "filter": None,
         "sender": None,
@@ -521,6 +503,139 @@ def test_sender_criteria_handles_email_and_fragment() -> None:
     assert mail_fetch.EmailFetcher._sender_criteria("Smith") == ['FROM "Smith"']
 
 
+@pytest.fixture
+def fake_imap_auth(monkeypatch):
+    api = import_module("common.api")
+    monkeypatch.setattr(api, "_dispatch_yandex_api", lambda invoke, auth, ctx: invoke(ctx))
+
+
+def test_telemost_fetch_and_archive_survive_unbounded_search_omission(tmp_path, monkeypatch, capsys, fake_imap_auth):
+    from types import SimpleNamespace
+
+    process_meeting = import_module("telemost.scripts.process_meeting")
+
+    summary_subject = "Конспект встречи"
+    recording_subject = "Запись встречи"
+    meeting_link = "https://telemost.yandex.ru/j/1000000001"
+    media_link = "https://yadi.sk/d/fixture_video"
+    transcript = (
+        "Встреча проходила 08.02.2026 с 19:07 (MSK).\n\n"
+        "Участник (голос 1):\n[00:00:01] Проверочная реплика.\n"
+    )
+    messages = {}
+    for uid, subject, body in (
+        (11, summary_subject, f"Конспектирование началось 08.02.2026 в 19:07 (MSK)\n{meeting_link}\nИтоги встречи."),
+        (12, recording_subject, f"Запись началась 08.02.2026 в 19:07\n{meeting_link}\n{media_link}"),
+    ):
+        msg = EmailMessage()
+        msg["Subject"] = f"{subject} от 08.02.2026"
+        msg["From"] = "keeper@telemost.yandex.ru"
+        msg["Date"] = "Sun, 08 Feb 2026 20:00:00 +0300"
+        msg.set_content(body)
+        if uid == 11:
+            msg.add_attachment(transcript, filename="2026-02-08 19_07 (MSK) 1000000001.txt")
+        messages[str(uid).encode()] = msg.as_bytes()
+
+    class Mailbox(LogoutConn):
+        def search(self, charset, *criteria):
+            assert charset == "UTF-8"
+            return "OK", [b"2" if recording_subject.encode() in criteria[-1] else b""]
+
+        def fetch(self, sequence, query):
+            assert (sequence, query) == (b"2", "(UID)")
+            return "OK", [b"2 (UID 12)"]
+
+        def uid(self, command, *args):
+            if command == "SEARCH":
+                charset, encoding, uid_key, uid_range, subject = args
+                assert (charset, encoding, uid_key) == ("CHARSET", "UTF-8", b"UID")
+                uid = b"11" if summary_subject.encode() in subject else b"12"
+                lower = int(uid_range.split(b":")[0])
+                # n:* can include the last message even when n exceeds it.
+                return "OK", [uid if int(uid) >= lower or uid == b"12" else b""]
+            assert command == "FETCH"
+            return "OK", [(b"message", messages[args[0]])]
+
+    fetcher = build_fetcher(
+        filters={"telemost": {"any": [{"subject": summary_subject}, {"subject": recording_subject}]}},
+        run_options={"account": "alex", "filter": "telemost"},
+    )
+    fetcher.data_dir = tmp_path
+    cursor = fetcher.state["filters"]["telemost"]["accounts"]["alex"]
+    cursor.update({branch["branch_key"]: 10 for branch in fetcher.run_filters[0]["any"]})
+    monkeypatch.setattr(fetcher, "_connect_imap", lambda *_: Mailbox())
+    monkeypatch.setattr(mail_fetch, "EmailFetcher", lambda **_: fetcher)
+    monkeypatch.setattr(process_meeting, "load_runtime_context", lambda *a, **kw: SimpleNamespace(data_dir=tmp_path))
+    fetch_argv = ["fetch_emails.py", "--account", "alex", "--filter", "telemost"]
+    monkeypatch.setattr(sys, "argv", fetch_argv)
+    mail_fetch.main()
+    assert json.loads(capsys.readouterr().out)["fetched_total"] == 2
+
+    monkeypatch.setattr(sys, "argv", ["process_meeting.py"])
+    process_meeting.main()
+    capsys.readouterr()
+    meeting_meta, = (tmp_path / "meetings").glob("*/*/meeting.meta.json")
+    meeting = meeting_meta.parent
+    meta = json.loads(meeting_meta.read_text())
+    assert {source["imap_uid"] for source in meta["source_emails"]} == {11, 12}
+    assert meta["media_links"] == [media_link]
+    assert "Проверочная реплика" in (meeting / "transcript.txt").read_text()
+    assert (meeting / "summary.txt").stat().st_size > 0
+    assert len(list((tmp_path / "archive").glob("*/meta.json"))) == 2
+
+    fetcher.downloaded.clear()
+    monkeypatch.setattr(sys, "argv", fetch_argv)
+    mail_fetch.main()
+    assert json.loads(capsys.readouterr().out)["fetched_total"] == 0
+    assert not list((tmp_path / "incoming").glob("telemost/*/meta.json"))
+    assert len(list((tmp_path / "archive").glob("*/meta.json"))) == 2
+
+
+@pytest.mark.parametrize("search_status", ["NO", "BAD", "invalid", "interrupted", "connection"])
+def test_cli_reports_account_failure_without_hiding_successful_empty_account(
+    search_status, tmp_path, monkeypatch, capsys, fake_imap_auth,
+):
+    fetcher = build_fetcher(run_options={"filter": "telemost"})
+    fetcher.data_dir = tmp_path
+    fetcher.state["filters"]["telemost"]["accounts"]["beta"] = {}
+    state_before = json.dumps(fetcher.state)
+    checked = []
+
+    class FailingSearch(LogoutConn):
+        def uid(self, command, *args):
+            assert command == "SEARCH"
+            if search_status == "invalid":
+                return "OK", [None]
+            if search_status == "interrupted":
+                raise mail_fetch.imaplib.IMAP4.abort("socket closed")
+            return search_status, [b"search rejected"]
+
+    def connect(ctx):
+        checked.append(ctx.account)
+        if ctx.account == "beta":
+            return SearchConn()
+        if search_status == "connection":
+            raise mail_fetch.imaplib.IMAP4.error("authentication rejected")
+        return FailingSearch()
+
+    monkeypatch.setattr(fetcher, "_connect_imap", connect)
+    monkeypatch.setattr(mail_fetch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(mail_fetch, "EmailFetcher", lambda **_: fetcher)
+    monkeypatch.setattr(sys, "argv", ["fetch_emails.py", "--filter", "telemost", "--dry-run"])
+    with pytest.raises(SystemExit) as exc:
+        mail_fetch.main()
+    assert exc.value.code == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["accounts"] == {"alex": 0, "beta": 0}
+    assert report["failures"] == [{
+        "account": "alex", "filter": "telemost",
+        "stage": "connect" if search_status == "connection" else "search",
+    }]
+    assert checked[-1] == "beta"
+    assert json.dumps(fetcher.state) == state_before
+    assert not (tmp_path / "state.json").exists()
+
+
 def test_search_emails_uses_ascii_uid_search() -> None:
     fetcher = build_fetcher()
     conn = SearchConn(uid_result=b"8 11 12")
@@ -539,35 +654,32 @@ def test_search_emails_uses_ascii_uid_search() -> None:
             ),
         )
     ]
-    assert conn.search_calls == []
 
 
-def test_search_emails_uses_utf8_search_and_uid_mapping() -> None:
+def test_search_emails_requests_uids_directly_in_utf8() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(
-        search_result=b"1 3",
-        uid_lookup={b"1": 41, b"3": 44},
-    )
+    conn = SearchConn(uid_result=b"41 44")
 
     result = fetcher._search_emails(conn, "Мария", 40)
 
     assert result == [(41, b"41"), (44, b"44")]
-    assert conn.uid_calls == []
-    assert conn.search_calls == [("UTF-8", (b'FROM "\xd0\x9c\xd0\xb0\xd1\x80\xd0\xb8\xd1\x8f"',))]
-    assert conn.fetch_calls == [(b"1", "(UID)"), (b"3", "(UID)")]
+    assert conn.uid_calls == [
+        ("SEARCH", ("CHARSET", "UTF-8", b"UID", b"41:*", 'FROM "Мария"'.encode())),
+    ]
 
 
 def test_search_emails_normalizes_yo_in_subject_for_yandex_imap() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(search_result=b"1", uid_lookup={b"1": 41})
+    conn = SearchConn(uid_result=b"41")
 
     result = fetcher._search_emails(conn, "service.example", 40, subject="Счёт на оплату")
 
     assert result == [(41, b"41")]
-    assert conn.search_calls == [
+    assert conn.uid_calls == [
         (
-            "UTF-8",
+            "SEARCH",
             (
+                "CHARSET", "UTF-8", b"UID", b"41:*",
                 b'FROM "service.example"',
                 'SUBJECT "Счет на оплату"'.encode("utf-8"),
             ),
@@ -586,17 +698,23 @@ def test_branch_subject_matching_normalizes_yo() -> None:
     )
 
 
-def test_search_emails_handles_yandex_bytes_only_uid_fetch() -> None:
+def test_utf8_search_applies_both_uid_bounds() -> None:
     fetcher = build_fetcher()
-    conn = SearchConn(
-        search_result=b"888 5131",
-        uid_lookup={b"888": 929, b"5131": 5296},
-        bytes_only_uid_fetch=True,
-    )
+    conn = SearchConn(uid_result=b"41 44 51")
+    subject = 'SUBJECT "Конспект встречи"'
 
-    result = fetcher._search_emails(conn, "Евгений Войтенков", 1)
+    result = fetcher._search_emails_by_criteria(conn, [subject], 41, max_uid=50)
 
-    assert result == [(929, b"929"), (5296, b"5296")]
+    assert result == [(44, b"44")]
+    assert conn.uid_calls == [("SEARCH", ("CHARSET", "UTF-8", b"UID", b"42:50", subject.encode()))]
+
+
+def test_empty_uid_window_does_not_query_server() -> None:
+    fetcher = build_fetcher()
+    conn = SearchConn()
+
+    assert fetcher._search_emails_by_criteria(conn, ['SUBJECT "Конспект встречи"'], 50, max_uid=50) == []
+    assert conn.uid_calls == []
 
 
 def test_fetch_account_dry_run_collects_headers(monkeypatch) -> None:
@@ -733,6 +851,7 @@ def test_cli_dry_run_includes_headers(monkeypatch, capsys) -> None:
         run_filters = [{"name": "default"}]
         account_counts = {"alex": 0}
         filter_counts = {"default": 0}
+        failures = []
 
         def fetch_all(self, num_messages=None, dry_run=False):
             assert dry_run is True
@@ -778,6 +897,7 @@ def test_main_ad_hoc_code_search_returns_multiple_matches_for_newest_pick(monkey
             self.run_filters = [{"name": "default", "subject": "code", "since_date": "2026-05-26"}]
             self.account_counts = {"alex": 2}
             self.filter_counts = {"default": 2}
+            self.failures = []
             self.config = {"mail": {"output": {"max_inline_symbols": 10000}}}
 
         def fetch_all(self, num_messages=None, dry_run=False):
@@ -1240,6 +1360,7 @@ def test_main_spills_heavy_pending_output_to_file(monkeypatch, tmp_path, capsys)
             self.run_filters = [{"name": "telemost"}]
             self.account_counts = {"beta": 3}
             self.filter_counts = {"telemost": 2}
+            self.failures = []
             self.data_dir = tmp_path
             self.config = {"mail": {"output": {"max_inline_symbols": 10}}}
 
@@ -1315,6 +1436,7 @@ def test_main_dry_run_preview_body_includes_body(monkeypatch, capsys) -> None:
             self.run_filters = [{"name": "telemost"}]
             self.account_counts = {"beta": 1}
             self.filter_counts = {"telemost": 1}
+            self.failures = []
             self.config = {"mail": {"output": {"max_inline_symbols": 10000}}}
 
         def fetch_all(self, num_messages=None, dry_run=False):
