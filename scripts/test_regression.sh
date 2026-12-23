@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 pytest -q \
+  common/tests/test_api_runtime.py \
   common/tests/test_config_auth.py \
   common/tests/test_oauth_setup.py \
   common/tests/test_docs.py \

@@ -27,10 +27,12 @@ Runtime auth lives on decorated methods:
 `@yandex_api_method(method_id, one_of=[...])`, or
 `@yandex_api_method(method_id, all_of=[...])`. Callers do not pass tokens.
 
-The wrapper resolves managed tokens from token `client_id` plus app-config
-scopes, orders candidates by `good_at`, marks GOOD only after normal return,
-marks BAD only for `403 ForbiddenError`, and blocks before the API call when no
-candidate is eligible.
+The wrapper orders eligible tokens by `good_at`, followed by untested tokens.
+An explicit OAuth grant takes precedence over catalog scopes; a method with no
+eligible candidate is blocked before the API call. A successful response updates
+`good_at`. A managed HTTP `401` persists `bad_at` and `bad_reason` before trying
+the next token. HTTP `403` advances without changing the denied token's health;
+if no token succeeds, the original denial reaches the caller unchanged.
 
 ### Unknown OAuth Client IDs
 

@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -18,33 +19,28 @@ from telemost.scripts import settings as settings_cli
 TEST_ORG_ID = 1234567
 
 
-class FakeResponse:
+class FakeResponse(requests.Response):
     def __init__(self, status_code: int, payload=None):
+        super().__init__()
         self.status_code = status_code
-        self._payload = payload
-        self.text = json.dumps(payload) if payload is not None else ""
-        self.content = self.text.encode("utf-8")
-
-    def json(self):
-        if self._payload is None:
-            raise ValueError("No JSON")
-        return self._payload
+        self._content = json.dumps(payload).encode("utf-8") if payload is not None else b""
 
 
-class FakeSession:
+class FakeSession(requests.Session):
     def __init__(self, responses):
+        super().__init__()
         self.responses = list(responses)
         self.calls = []
 
-    def request(self, method, url, headers=None, json=None, params=None, timeout=None):
-        self.calls.append({"method": method, "url": url, "headers": headers or {}, "json": json, "params": params})
+    def request(self, method, url, *args, **kwargs):
+        self.calls.append({"method": method, "url": url, "headers": kwargs.get("headers") or {}, "json": kwargs.get("json"), "params": kwargs.get("params")})
         if not self.responses:
             raise AssertionError("Unexpected request with no queued response")
         return self.responses.pop(0)
 
 
 @pytest.fixture(autouse=True)
-def stub_token(monkeypatch, tmp_path):
+def stub_token(monkeypatch, tmp_path, request):
     data_dir = tmp_path / "yandex-data"
     token_path = data_dir / "auth" / "acct.token"
     token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,10 +64,10 @@ def stub_token(monkeypatch, tmp_path):
                     "catalog": {
                         "telemost": {
                             "client_id": "telemost-client",
-                            "scopes": [
-                                "telemost-api:conferences.read",
-                                "telemost-api:conferences.update",
-                            ],
+                            "scopes": getattr(request, "param", [
+                                "telemost-api:organization_settings.read",
+                                "telemost-api:organization_settings.update",
+                            ]),
                         },
                     },
                 },
@@ -84,6 +80,37 @@ def test_get_org_settings_requires_explicit_org_id():
     client = telemost_client.YandexTelemostClient("acct", session=FakeSession([]))
     with pytest.raises(telemost_client.TelemostError, match="Organization ID is required"):
         client.get_org_settings()
+
+
+@pytest.mark.parametrize("stub_token", [[
+    "telemost-api:conferences.read", "telemost-api:conferences.update"
+]], indirect=True)
+def test_conference_permissions_cannot_access_org_settings(stub_token):
+    session = FakeSession([])
+    client = telemost_client.YandexTelemostClient("acct", session=session)
+    with pytest.raises(telemost_client.TelemostError):
+        client.get_org_settings(org_id=TEST_ORG_ID)
+    with pytest.raises(telemost_client.TelemostError):
+        client.update_org_settings({"waiting_room_level_adhoc": {"value": "PUBLIC"}}, org_id=TEST_ORG_ID)
+    assert not session.calls
+
+
+@pytest.mark.parametrize("stub_token", [["telemost-api:organization_settings.update"]], indirect=True)
+def test_update_permission_cannot_read_org_settings(stub_token):
+    session = FakeSession([])
+    client = telemost_client.YandexTelemostClient("acct", session=session)
+    with pytest.raises(telemost_client.TelemostError):
+        client.get_org_settings(org_id=TEST_ORG_ID)
+    assert not session.calls
+
+
+@pytest.mark.parametrize("stub_token", [["telemost-api:organization_settings.read"]], indirect=True)
+def test_read_permission_cannot_update_org_settings(stub_token):
+    session = FakeSession([])
+    client = telemost_client.YandexTelemostClient("acct", session=session)
+    with pytest.raises(telemost_client.TelemostError):
+        client.update_org_settings({"waiting_room_level_adhoc": {"value": "PUBLIC"}}, org_id=TEST_ORG_ID)
+    assert not session.calls
 
 
 def test_get_org_settings_uses_explicit_org_id():

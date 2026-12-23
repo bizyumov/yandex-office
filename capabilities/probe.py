@@ -792,6 +792,10 @@ def build_method_scope_map() -> None:
                 del method["one_of"]
         if "all_of" in method:
             method["all_of"] = sorted(set(method["all_of"]))
+    # Historical observations do not establish these documented grants.
+    for row in load_capabilities()["methods"]:
+        if row.get("scope_source") == "documented":
+            method_scope_map["methods"][row["id"]] = {"one_of": [row["documented_permission"]]}
     write_json(METHOD_SCOPE_MAP, method_scope_map)
     print(f"method-scope-map methods={len(method_scope_map['methods'])}")
 

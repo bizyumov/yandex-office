@@ -87,6 +87,7 @@ def import_managed_oauth_token(
     account: str | None = None,
     service: str | None = None,
     selected_app_id: str | None = None,
+    granted_scopes: list[str] | None = None,
 ) -> ManagedTokenImportResult:
     """Verify and store a managed OAuth token under the requested or resolved account file."""
     resolve_data_dir(data_dir_override=data_dir)
@@ -191,6 +192,8 @@ def import_managed_oauth_token(
         previous = token_data.pop(token, {})
         entry = dict(token_data.get(existing_key, previous))
         entry.update(access_token=token, client_id=identity.client_id)
+        if granted_scopes is not None:
+            entry["granted_scopes"] = sorted(set(granted_scopes))
         token_data[existing_key] = entry
         return token_data
 

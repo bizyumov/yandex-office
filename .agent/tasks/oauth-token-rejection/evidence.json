@@ -1,0 +1,10 @@
+{
+  "baseline": "cd9f99c",
+  "pull_request": 77,
+  "red": {"dispatch_and_decorators_failed": 11, "granted_scope_failed": 2},
+  "regression": {"passed": 258, "failed": 0},
+  "full_pytest": {"passed": 330, "failed": 0, "warnings": 1},
+  "capability_validation": {"status": "pass", "methods": 317, "probe_contexts": 32},
+  "decorator_audit": {"baseline_unmatched": 5, "candidate_unmatched": 5, "new_findings": 0},
+  "production_credentials_modified": false
+}

@@ -186,7 +186,7 @@ def main() -> int:
         contexts = validate_atomic(errors, scopes)
         method_ids = validate_methods(errors, scopes)
         validate_matrix(errors, method_ids, contexts)
-        validate_requirements(errors, method_ids, contexts)
+        validate_requirements(errors, method_ids, scopes | contexts)
         validate_no_secret_leaks(errors)
     except Exception as exc:
         errors.append(str(exc))

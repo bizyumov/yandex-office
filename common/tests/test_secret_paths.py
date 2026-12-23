@@ -28,11 +28,8 @@ def test_auth_paths_are_module_level_declarations(tmp_path: Path) -> None:
     assert "{" not in str(c.LEGACY_ACCESS_STORAGE)
 
 
-def test_runtime_auth_file_uses_standard_user_secrets_directory(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_runtime_auth_file_uses_standard_user_secrets_directory(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
     data_dir = tmp_path / "runtime" / "yandex-data"
     sync_data_dir(data_dir)
 
@@ -52,11 +49,8 @@ def test_runtime_auth_file_uses_standard_user_secrets_directory(
     assert path == home / "secrets" / "yandex-office" / "work.token"
 
 
-def test_account_listing_migrates_legacy_token_and_warns(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
+def test_account_listing_migrates_legacy_token_and_warns(tmp_path: Path, capsys) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
     data_dir = tmp_path / "runtime" / "yandex-data"
     sync_data_dir(data_dir)
     legacy_path = data_dir / "auth" / "work.token"
@@ -78,11 +72,8 @@ def test_account_listing_migrates_legacy_token_and_warns(
     )
 
 
-def test_account_listing_prefers_canonical_token_without_touching_legacy(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
+def test_account_listing_prefers_canonical_token_without_touching_legacy(tmp_path: Path, capsys) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
     data_dir = tmp_path / "runtime" / "yandex-data"
     sync_data_dir(data_dir)
     canonical_path = home / "secrets" / "yandex-office" / "work.token"
@@ -106,11 +97,8 @@ def test_account_listing_prefers_canonical_token_without_touching_legacy(
     assert captured.err == ""
 
 
-def test_resolve_token_migrates_requested_legacy_account(
-    monkeypatch, tmp_path: Path, capsys
-) -> None:
+def test_resolve_token_migrates_requested_legacy_account(tmp_path: Path, capsys) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
     data_dir = tmp_path / "runtime" / "yandex-data"
     legacy_path = data_dir / "auth" / "work.token"
     canonical_path = home / "secrets" / "yandex-office" / "work.token"
@@ -137,11 +125,7 @@ def test_resolve_token_migrates_requested_legacy_account(
     assert "successfully moved" in captured.err
 
 
-def test_bootstrap_does_not_create_legacy_auth_directory(
-    monkeypatch, tmp_path: Path
-) -> None:
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
+def test_bootstrap_does_not_create_legacy_auth_directory(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     script_path = repo / "scripts" / "oauth_setup.py"
     script_path.parent.mkdir(parents=True)

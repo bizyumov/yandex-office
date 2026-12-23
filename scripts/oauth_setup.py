@@ -524,6 +524,9 @@ def main() -> None:
                         continue
                     raise
                 token = str(token_payload.get("access_token") or "").strip()
+                scope = token_payload.get("scope")
+                if "scope" in token_payload and not isinstance(scope, str):
+                    raise RuntimeError("Yandex token response has an invalid scope field")
                 import_result = import_managed_oauth_token(
                     config=config,
                     data_dir=data_dir,
@@ -533,6 +536,7 @@ def main() -> None:
                     email=args.email,
                     account=args.account,
                     selected_app_id=app_id or None,
+                    granted_scopes=scope.split() if isinstance(scope, str) else None,
                 )
                 matched_index = index
                 matched_pending = pending

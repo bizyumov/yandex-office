@@ -849,12 +849,12 @@
     },
     "telemost.organizations.settings.get": {
       "one_of": [
-        "telemost-api:conferences.read"
+        "telemost-api:organization_settings.read"
       ]
     },
     "telemost.organizations.settings.put": {
       "one_of": [
-        "telemost-api:conferences.update"
+        "telemost-api:organization_settings.update"
       ]
     },
     "tracker.admin_create_resolution": {
