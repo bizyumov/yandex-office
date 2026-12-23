@@ -56,6 +56,7 @@ Yandex identity behind an alias. Apps, scopes, and tokens are defined in
 - Config and data shape: `references/config-data-and-tests.md`
 - Service overview: `references/yandex-service-reference.md`
 - Extension reference: `references/yandex-office-extension.md`
+- Disk document search on large disks: `references/disk-document-search.md`
 
 ## Account-First Workflow
 
