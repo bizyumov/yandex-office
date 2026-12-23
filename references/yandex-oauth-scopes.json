@@ -84,6 +84,8 @@
   {"id":"telemost-api:conferences.delete","title":"Удаление встреч и трансляций в Телемосте","title_en":"Delete Telemost meetings and broadcasts","tags":[],"requiresApproval":false},
   {"id":"telemost-api:conferences.read","title":"Чтение данных о встречах и трансляциях в Телемосте","title_en":"Read Telemost meeting and broadcast data","tags":[],"requiresApproval":false},
   {"id":"telemost-api:conferences.update","title":"Редактирование данных о встречах и трансляциях в Телемосте","title_en":"Edit Telemost meeting and broadcast data","tags":[],"requiresApproval":false},
+  {"id":"telemost-api:organization_settings.read","title":"Чтение настроек Телемоста организации","title_en":"Read Telemost organization settings","tags":[],"requiresApproval":false},
+  {"id":"telemost-api:organization_settings.update","title":"Изменение настроек Телемоста организации","title_en":"Update Telemost organization settings","tags":[],"requiresApproval":false},
   {"id":"tracker:read","title":"Чтение из трекера","title_en":"Read from Yandex Tracker","tags":[],"requiresApproval":false},
   {"id":"tracker:write","title":"Запись в трекер","title_en":"Write to Yandex Tracker","tags":[],"requiresApproval":false},
   {"id":"tv:use","title":"Использование телепрограммы","title_en":"Use TV program","tags":[],"requiresApproval":false},

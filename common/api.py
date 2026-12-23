@@ -3,10 +3,8 @@
 This module is the GH41 low-level runtime boundary:
 
 - API methods declare their auth shape once with ``@yandex_api_method``.
-- Runtime token selection uses token-file ``client_id`` values plus config app
-  scopes.
-- HTTP response handling centralizes the current matrix-backed auth split:
-  only ``403 ForbiddenError`` rejects a token candidate.
+- Runtime token selection matches the method's required scopes.
+- HTTP 401 rejects a credential; HTTP 403 denies only the current attempt.
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.auth import (
     TokenRef,
     build_approval_url,
+    explicit_granted_scopes,
     load_prepared_token_file,
     token_refs,
     update_token_file,
@@ -46,7 +45,7 @@ from common.oauth_apps import (
 
 
 class YandexApiError(RuntimeError):
-    """Provider response that is not a token-rotation signal."""
+    """Provider response with its HTTP status and original payload."""
 
     def __init__(
         self,
@@ -309,7 +308,7 @@ def _ordered_refs(refs: list[TokenRef]) -> list[TokenRef]:
     """Prefer latest known-good tokens, then neutral tokens; skip bad tokens."""
 
     good = sorted(
-        (ref for ref in refs if ref.good_at),
+        (ref for ref in refs if ref.good_at and not ref.bad_at),
         key=lambda ref: ref.good_at or "",
         reverse=True,
     )
@@ -330,12 +329,16 @@ def candidate_tokens(
 
     candidates: list[TokenRef] = []
     for ref in token_refs(token_data):
+        if ref.bad_at:
+            continue
         app = _app_for_client_id(config, ref.client_id)
         if app is None:
             raise TokenConfigError(
                 f"Token references client_id missing from app config: {ref.client_id}"
             )
-        if _token_matches(auth, _clean_scopes(app.get("scopes"))):
+        granted = explicit_granted_scopes(token_data, ref.source_key)
+        scopes = granted if granted is not None else _clean_scopes(app.get("scopes"))
+        if _token_matches(auth, scopes):
             candidates.append(ref)
     return _ordered_refs(candidates)
 
@@ -380,7 +383,7 @@ def _upgrade_missing_client_apps(
     missing_refs = [
         ref
         for ref in token_refs(token_data)
-        if (
+        if not ref.bad_at and (
             (app := _app_for_client_id(ctx.config, ref.client_id)) is None
             or _app_has_unresolved_scopes(app)
         )
@@ -485,7 +488,10 @@ def _mark_token(token_data: dict[str, Any], token_ref: TokenRef, *, good: bool) 
         entry = {"client_id": token_ref.client_id}
     entry.pop("good_at", None)
     entry.pop("bad_at", None)
+    entry.pop("bad_reason", None)
     entry["good_at" if good else "bad_at"] = _timestamp()
+    if not good:
+        entry["bad_reason"] = "401 Unauthorized"
     token_data[token_ref.source_key] = entry
 
 
@@ -536,11 +542,7 @@ def _provider_payload(response: requests.Response) -> tuple[Any, str | None, str
 def _raise_provider_error(response: requests.Response) -> None:
     """Raise the shared provider exception for one response."""
     payload, provider_error, message = _provider_payload(response)
-    error_cls = (
-        TokenRejected
-        if response.status_code == 403 and provider_error == "ForbiddenError"
-        else YandexApiError
-    )
+    error_cls = TokenRejected if response.status_code == 401 else YandexApiError
     raise error_cls(
         provider_error=provider_error,
         status_code=response.status_code,
@@ -678,6 +680,8 @@ def _dispatch_yandex_api(
         )
     )
 
+    denied: YandexApiError | None = None
+    unauthorized: TokenRejected | None = None
     for token_ref in candidates:
         token_ctx = dispatch_ctx.for_token(
             token_ref,
@@ -686,18 +690,25 @@ def _dispatch_yandex_api(
         )
         try:
             result = invoke(token_ctx)
-        except TokenRejected:
+        except TokenRejected as exc:
             _mark_token(token_data, token_ref, good=False)
             _persist_token_health(token_path, token_ref, good=False)
+            unauthorized = exc
             continue
-        except Exception:
-            # Non-auth failures are business/API failures. Do not poison the token
-            # and do not mark it good: the method did not complete normally.
-            raise
+        except YandexApiError as exc:
+            if exc.status_code != 403:
+                raise
+            if denied is None:
+                denied = exc
+            continue
         _mark_token(token_data, token_ref, good=True)
         _persist_token_health(token_path, token_ref, good=True)
         return result
 
+    if denied is not None:
+        raise denied
+    if unauthorized is not None:
+        raise unauthorized
     raise BlockedYandexMethodError(
         f"No usable token completed {auth.method_id}",
         method_id=auth.method_id,

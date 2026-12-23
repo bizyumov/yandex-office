@@ -84,7 +84,9 @@ class YandexTelemostClient:
             "status_code": exc.status_code,
             "response": exc.payload if exc.payload is not None else exc.message,
         }
-        if exc.status_code in (401, 403):
+        if exc.status_code == 401:
+            return TelemostError("Telemost API authentication failed", **details)
+        if exc.status_code == 403:
             return TelemostError("Telemost API access denied", **details)
         if exc.status_code == 402:
             return TelemostError("Telemost live stream requires a paid Yandex 360 tariff", **details)
@@ -178,7 +180,7 @@ class YandexTelemostClient:
             timeout=30,
         )
 
-    @yandex_api_method("telemost.organizations.settings.get", one_of=["telemost-api:conferences.read"])
+    @yandex_api_method("telemost.organizations.settings.get", one_of=["telemost-api:organization_settings.read"])
     def _api_get_org_settings(self, ctx: YandexApiContext, org_id: int | str) -> dict[str, Any]:
         """GET /organizations/{org_id}/settings."""
 
@@ -190,7 +192,7 @@ class YandexTelemostClient:
             timeout=30,
         ) or {}
 
-    @yandex_api_method("telemost.organizations.settings.put", one_of=["telemost-api:conferences.update"])
+    @yandex_api_method("telemost.organizations.settings.put", one_of=["telemost-api:organization_settings.update"])
     def _api_put_org_settings(
         self,
         ctx: YandexApiContext,

@@ -363,8 +363,7 @@ Agents may additionally use these derived categories for remediation:
 
 - `missing_or_invalid_credentials`: no token, expired token, rejected token, or
   protocol credential failure
-- `missing_scope_or_wrong_app`: generic OAuth `403 ForbiddenError` after a
-  decorated method selected a candidate token
+- `access_denied`: HTTP `403` with the provider's reason for rejecting the operation
 - `account_or_org_policy_blocked`: post-auth provider policy, tariff, or org
   denial, such as Telemost `OrganizationSettingsAccessForbidden`
 - `missing_resource_or_fixture`: protected API reached, but the requested
@@ -373,9 +372,19 @@ Agents may additionally use these derived categories for remediation:
   business validation failed
 - `transient_or_unknown`: transport, rate-limit, server, or ambiguous failure
 
-Only `403 ForbiddenError` becomes a token-rotation signal. Other provider
-errors pass through with their exact payload and do not update token `good_at`
-or `bad_at`.
+For managed HTTP requests, `401 Unauthorized` rejects the selected credential:
+persist `bad_at` and `bad_reason`, remove `good_at`, then try the next eligible
+token for the same account. On `403`, try the next eligible token without
+changing either timestamp. If no token succeeds, return the original denial
+when any candidate returned `403`; do not ask for reauthorization for that
+denial. Public requests and other errors do not update token health. Historical
+`bad_at` entries without a reason are not evidence of a `401`.
+
+Screen-code authorization always requests an explicit list of scopes. Token
+import stores the list returned by Yandex, or the exact list saved when the
+authorization link was issued if Yandex omits `scope`. The recorded grant
+takes precedence over the app catalog. Previously stored tokens without a
+recorded grant retain catalog-based selection.
 
 Important:
 

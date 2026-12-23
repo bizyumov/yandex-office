@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import sys
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -582,14 +585,30 @@ def test_oauth_setup_code_flow_start_writes_ordered_pending_registry(
     assert [entry["app_id"] for entry in pending] == ["mail-readonly", "disk-read"]
     assert pending[0]["client_id"] == "mail-client"
     assert pending[1]["client_id"] == "disk-client"
+    urls = [line.strip() for line in captured.out.splitlines() if line.strip().startswith("https://oauth.yandex.ru/authorize?")]
+    assert len(urls) == 2
+    requested = [parse_qs(urlsplit(url).query)["scope"][0].split() for url in urls]
+    assert requested == [["mail:imap_ro"], ["cloud_api:disk.read"]]
+    assert [entry["requested_scopes"] for entry in pending] == requested
     assert pending[0]["created_at"] < pending[1]["created_at"]
     assert pending[0]["expires_at"] - pending[0]["created_at"] == 600
 
 
+@pytest.mark.parametrize("scope, recorded, expected_grant", [
+    ("cloud_api:disk.read cloud_api:disk.read", True, ["cloud_api:disk.read"]),
+    ("", True, []),
+    (None, True, ["cloud_api:disk.read", "cloud_api:disk.write"]),
+    ("cloud_api:disk.read", False, ["cloud_api:disk.read"]),
+    (None, False, None),
+    (["cloud_api:disk.read"], True, None),
+])
 def test_oauth_setup_code_flow_complete_tries_registry_in_issue_order(
     monkeypatch,
     tmp_path: Path,
     capsys,
+    scope,
+    recorded,
+    expected_grant,
 ) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -613,6 +632,7 @@ def test_oauth_setup_code_flow_complete_tries_registry_in_issue_order(
                         "client_id": "disk-client",
                         "redirect_uri": "https://oauth.yandex.ru/verification_code",
                         "code_verifier": "disk-verifier",
+                        **({"requested_scopes": ["cloud_api:disk.read", "cloud_api:disk.write"]} if recorded else {}),
                         "created_at": 1700000001,
                         "expires_at": 4102444800,
                     },
@@ -631,7 +651,9 @@ def test_oauth_setup_code_flow_complete_tries_registry_in_issue_order(
         data_dir=data_dir.resolve(),
         agent_config_path=data_dir / "config.agent.json",
         agent_config={},
-        config={"oauth_apps": {"catalog": {"disk-read": {"service": "disk", "client_id": "disk-client"}}}},
+        config={"oauth_apps": {"catalog": {"disk-read": {
+            "service": "disk", "client_id": "disk-client", "scopes": ["cloud_api:disk.app_folder"],
+        }}}},
     )
     calls: list[tuple[str, str]] = []
 
@@ -644,30 +666,33 @@ def test_oauth_setup_code_flow_complete_tries_registry_in_issue_order(
             )
         if client_id != "disk-client":
             raise RuntimeError("bad_verification_code: Invalid code")
-        return {"access_token": "disk-access-token", "token_type": "bearer"}
+        response = {"access_token": "disk-access-token", "token_type": "bearer"}
+        if scope is not None:
+            response["scope"] = scope
+        return response
 
     def fake_import(**kwargs):
         calls.append(("import", kwargs["selected_app_id"]))
-        return type(
-            "ImportResult",
-            (),
-            {
-                "warnings": [],
-                "resolved_account": kwargs.get("account") or "user",
-                "identity": verified("user@example.com", "disk-client"),
-                "token_path": canonical_token(kwargs.get("account") or "user"),
-                "token_data": {"email": "user@example.com", "disk-access-token": {"client_id": "disk-client"}},
-            },
-        )()
+        return token_import.import_managed_oauth_token(**kwargs)
 
     monkeypatch.setattr(oauth_setup, "bootstrap_runtime_context", lambda *_args, **_kwargs: runtime)
     monkeypatch.setattr(oauth_setup, "_exchange_authorization_code_for_token", fake_exchange, raising=False)
     monkeypatch.setattr(oauth_setup, "import_managed_oauth_token", fake_import)
+    monkeypatch.setattr(token_import, "verify_token_identity", lambda *_args, **_kwargs: verified("user@example.com", "disk-client"))
     monkeypatch.setattr(
         sys,
         "argv",
         ["oauth_setup.py", "--code-flow", "complete", "--code", "short-confirmation-code"],
     )
+
+    if expected_grant is None:
+        with pytest.raises(SystemExit) as failure:
+            oauth_setup.main()
+        assert failure.value.code == 1
+        error = capsys.readouterr().err
+        assert ("invalid scope field" if isinstance(scope, list) else "Start a new authorization") in error
+        assert not canonical_token("user").exists()
+        return
 
     oauth_setup.main()
 
@@ -686,6 +711,8 @@ def test_oauth_setup_code_flow_complete_tries_registry_in_issue_order(
     ]
     registry_after = json.loads(registry_path.read_text(encoding="utf-8"))
     assert [entry["app_id"] for entry in registry_after["pending"]] == ["mail-readonly"]
+    entry = json.loads(canonical_token("user").read_text())["disk-read-1"]
+    assert entry["granted_scopes"] == expected_grant
 
 
 def test_oauth_setup_imports_generic_env_token_without_app(

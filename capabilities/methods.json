@@ -529,6 +529,8 @@
       "http_method": "POST",
       "path": "/v1/disk/resources/upload",
       "operation": "Upload from URL (Disk path)",
+      "documented_permission": "cloud_api:disk.write",
+      "scope_source": "documented",
       "classification": "current_used",
       "request_fixture_fields": [
         "path",
@@ -567,6 +569,8 @@
       "http_method": "POST",
       "path": "/v1/disk/resources/upload",
       "operation": "Upload from URL (app folder path)",
+      "documented_permission": "cloud_api:disk.app_folder",
+      "scope_source": "documented",
       "classification": "current_used",
       "request_fixture_fields": [
         "path",
@@ -13347,7 +13351,8 @@
         "telemost-docs",
         "settings-read"
       ],
-      "documented_permission": "telemost-api:conferences.read",
+      "documented_permission": "telemost-api:organization_settings.read",
+      "scope_source": "documented",
       "probe_requests": [
         {
           "id": "telemost-get-org-settings",
@@ -13380,7 +13385,8 @@
         "telemost-docs",
         "settings-update"
       ],
-      "documented_permission": "telemost-api:conferences.update",
+      "documented_permission": "telemost-api:organization_settings.update",
+      "scope_source": "documented",
       "probe_requests": [
         {
           "id": "telemost-update-org-settings",

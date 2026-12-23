@@ -178,6 +178,9 @@ CLI options:
 Persistence rules:
 
 - `--dry-run` never writes state.
+- Read `failures` before interpreting a zero count. Each failed connection or search adds an entry with `account`, `filter` and `stage` (`connect` or `search`). The CLI still processes the other selected accounts, prints the JSON report and exits with status `1` when this list is nonempty. An empty successful search is not a failure.
+- UTF-8 searches add `ALL` and send a non-ASCII subject as a byte-counted literal. They resolve SEARCH sequence numbers with batched `FETCH` and require a complete mapping. They do not add a server-side UID bound.
+- Separately searched subject branches resume from their own saved position. If a download is incomplete, the run reports `stage: fetch` and stops that account before advancing past the failed message.
 - `--from-uid` is always treated as non-persistent.
 - `--uid` is always treated as non-persistent.
 - Raw CLI filter overrides used without `--filter` are treated as ad-hoc runs and do not advance persistent cursors.

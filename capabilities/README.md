@@ -235,10 +235,11 @@ Telemost is empirically mapped for the nine methods exposed by the current
 official docs and OpenAPI specification. The method inventory lives in
 `methods.json`; the generated access map lives in `method-scope-map.json`.
 
-- Organization settings rows require the documented read/update scopes, but the
-  live account used for probing is not an organization admin. The probe treats
-  `OrganizationSettingsAccessForbidden` as positive scope evidence for these
-  rows because it is the documented post-scope account-role failure.
+- Organization settings require the documented `organization_settings.read`
+  and `organization_settings.update` scopes. Historical probe rows record
+  `OrganizationSettingsAccessForbidden` with conference scopes; those rows do
+  not establish access to settings. The generated scope map uses the documented
+  permissions for these two methods rather than the historical probe results.
 - Cohost delete uses a syntactically valid nonexistent Yandex email and treats
   `NoSuchUserPrincipalsFound` as positive scope evidence for the update token,
   because that error is reached only after the request passes the method's

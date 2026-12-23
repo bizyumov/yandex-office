@@ -164,7 +164,10 @@ Role-list values:
 When Yandex returns additional settings fields beyond the documented core set, the client preserves them if you round-trip the full JSON payload from `settings.py get` back into `settings.py update --settings-file ...`.
 
 `org_id` is supplied explicitly with `--org-id`. Auth is handled by the shared
-decorator dispatcher.
+decorator dispatcher. `get` requires `telemost-api:organization_settings.read`;
+`update` requires `telemost-api:organization_settings.update`. Conference scopes
+do not grant access to organization settings. Yandex also requires an
+organization administrator.
 
 ## How It Works
 

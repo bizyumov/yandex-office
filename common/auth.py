@@ -513,6 +513,17 @@ def _token_scopes(token_data: dict[str, Any], token_key: str) -> set[str]:
     return set()
 
 
+def explicit_granted_scopes(token_data: dict[str, Any], token_key: str) -> set[str] | None:
+    """Return the provider grant; distinguish absent from explicitly empty."""
+    entry = get_token_entry(token_data, token_key)
+    if "granted_scopes" not in entry:
+        return None
+    scopes = entry["granted_scopes"]
+    if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+        raise TokenResolutionError("Invalid stored OAuth grant", token_key=token_key)
+    return set(scopes)
+
+
 def _catalog_app_for_client_id(config: dict[str, Any], client_id: str) -> dict[str, Any] | None:
     catalog = config.get("oauth_apps", {}).get("catalog", {})
     if not isinstance(catalog, dict):
@@ -547,6 +558,9 @@ def _token_satisfies_scopes(
 ) -> bool:
     if not required_scopes:
         return True
+    explicit = explicit_granted_scopes(token_data, token_key)
+    if explicit is not None:
+        return set(required_scopes).issubset(explicit)
     granted = _token_scopes(token_data, token_key)
     if config is not None:
         client_id = str(get_token_entry(token_data, token_key).get("client_id") or "").strip()
@@ -567,21 +581,19 @@ def _approval_details(
     client_id = token_entry.get("client_id")
     if not client_id:
         return {}
-    combined_scopes = set(required_scopes)
-    combined_scopes.update(_token_scopes(token_data, token_key))
-    combined_scopes.update(_catalog_scopes(config, str(client_id)))
+    catalog = _catalog_scopes(config, str(client_id))
+    legacy = _token_scopes(token_data, token_key)
+    combined_scopes = set(required_scopes) | legacy | catalog
     approval_url = build_approval_url(
         config,
         client_id=client_id,
         scopes=sorted(combined_scopes),
     )
+    explicit = explicit_granted_scopes(token_data, token_key)
+    available = explicit if explicit is not None else legacy | catalog
     return {
         "approval_url": approval_url,
-        "missing_scopes": sorted(
-            set(required_scopes)
-            - _token_scopes(token_data, token_key)
-            - _catalog_scopes(config, str(client_id))
-        ),
+        "missing_scopes": sorted(set(required_scopes) - available),
     }
 
 
@@ -640,6 +652,8 @@ def resolve_token(
         )
 
     for token_ref in token_refs(token_data):
+        if token_ref.bad_at:
+            continue
         token_key = token_ref.source_key
         if _token_satisfies_scopes(
             token_data,
