@@ -2,6 +2,30 @@
 
 All public `yandex-office` skill releases use the `YYYY.M.D` version format.
 
+## 2026.12.23
+
+### Fixed
+
+- Telemost mail retrieval uses standard IMAP subject search with UTF-8 literals
+  and validates sequence-to-message mappings before advancing the cursor.
+  Partial fetches and account failures are reported instead of being counted as
+  successful retrievals.
+- Managed HTTP calls mark a token rejected by HTTP `401` as bad before trying
+  another eligible token. HTTP `403` tries other eligible tokens without
+  invalidating the rejected token; if access is still denied, the client reports
+  the provider's error.
+- OAuth screen-code authorization records the exact scopes requested and stores
+  the grant reported by Yandex. If Yandex omits `scope`, the client uses the
+  recorded request rather than the current app catalog. Token selection respects
+  the stored grant.
+- Telemost organization settings use their documented permissions instead of
+  conference permissions.
+
+### Added
+
+- Linked the guide for finding and verifying documents on large Yandex Disks
+  from the main skill reference map.
+
 ## 2026.10.20
 
 ### Fixed
