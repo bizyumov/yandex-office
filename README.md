@@ -380,9 +380,11 @@ when any candidate returned `403`; do not ask for reauthorization for that
 denial. Public requests and other errors do not update token health. Historical
 `bad_at` entries without a reason are not evidence of a `401`.
 
-When OAuth explicitly returns `scope`, the recorded grant takes precedence
-over the application's catalog permissions. Tokens without a recorded grant
-retain the catalog-based selection behavior.
+Screen-code authorization always requests an explicit list of scopes. Token
+import stores the list returned by Yandex, or the exact list saved when the
+authorization link was issued if Yandex omits `scope`. The recorded grant
+takes precedence over the app catalog. Previously stored tokens without a
+recorded grant retain catalog-based selection.
 
 Important:
 

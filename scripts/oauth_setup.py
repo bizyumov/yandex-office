@@ -125,6 +125,7 @@ def _write_pending_code_flow(
     redirect_uri: str,
     code_verifier: str,
     state: str,
+    requested_scopes: list[str],
     account: str | None,
     email: str | None,
 ) -> Path:
@@ -132,12 +133,13 @@ def _write_pending_code_flow(
     app_id = _validate_code_flow_app_id(app_id)
     registry = _load_code_flow_registry()
     created_at = _next_unique_created_at(registry)
-    payload = {
+    payload: dict[str, object] = {
         "app_id": app_id,
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "code_verifier": code_verifier,
         "state": state,
+        "requested_scopes": requested_scopes,
         "created_at": created_at,
         "expires_at": created_at + OAUTH_CODE_FLOW_PENDING_TTL_SECONDS,
     }
@@ -178,7 +180,8 @@ def _unexpired_pending_code_flows() -> list[tuple[int, dict[str, object]]]:
 def _build_code_flow_authorization_url(
     config: dict[str, object],
     *,
-    plan,
+    client_id: str,
+    requested_scopes: list[str],
     code_challenge: str,
     state: str,
     email: str | None,
@@ -190,17 +193,17 @@ def _build_code_flow_authorization_url(
     )
     params: dict[str, str] = {
         "response_type": "code",
-        "client_id": plan.client_id,
+        "client_id": client_id,
         "redirect_uri": OAUTH_SCREEN_CODE_REDIRECT_URI,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "state": state,
         "force_confirm": "yes",
+        "scope": " ".join(requested_scopes),
     }
     if email:
         params["login_hint"] = email
-    if plan.include_scope_in_url and plan.scopes:
-        params["scope"] = " ".join(sorted(set(plan.scopes)))
+
     return f"{oauth_base}?{urlencode(params)}"
 
 
@@ -212,12 +215,16 @@ def _start_code_flow(
     email: str | None,
 ) -> Path:
     """Create pending PKCE state and print the screen-code URL."""
+    requested_scopes = sorted(set(plan.scopes))
+    if not requested_scopes or "unresolved" in requested_scopes:
+        raise ValueError(f"Configured OAuth app '{plan.app_id}' needs verified scopes before authorization")
     code_verifier = _urlsafe_b64(secrets.token_bytes(48))
     code_challenge = _urlsafe_b64(hashlib.sha256(code_verifier.encode("ascii")).digest())
     state = secrets.token_urlsafe(24)
     auth_url = _build_code_flow_authorization_url(
         config,
-        plan=plan,
+        client_id=plan.client_id,
+        requested_scopes=requested_scopes,
         code_challenge=code_challenge,
         state=state,
         email=email,
@@ -228,6 +235,7 @@ def _start_code_flow(
         redirect_uri=OAUTH_SCREEN_CODE_REDIRECT_URI,
         code_verifier=code_verifier,
         state=state,
+        requested_scopes=requested_scopes,
         account=account,
         email=email,
     )
@@ -489,15 +497,15 @@ def main() -> None:
         if args.code_flow == "start":
             try:
                 plan = plan_oauth_app_setup(config, app_id=str(args.app))
+                _start_code_flow(
+                    config=config,
+                    plan=plan,
+                    account=args.account,
+                    email=args.email,
+                )
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 sys.exit(2)
-            _start_code_flow(
-                config=config,
-                plan=plan,
-                account=args.account,
-                email=args.email,
-            )
             return
         try:
             code = str(args.code or "").strip()
@@ -524,9 +532,22 @@ def main() -> None:
                         continue
                     raise
                 token = str(token_payload.get("access_token") or "").strip()
-                scope = token_payload.get("scope")
-                if "scope" in token_payload and not isinstance(scope, str):
-                    raise RuntimeError("Yandex token response has an invalid scope field")
+                if "scope" in token_payload:
+                    scope = token_payload["scope"]
+                    if not isinstance(scope, str):
+                        raise RuntimeError("Yandex token response has an invalid scope field")
+                    granted_scopes = scope.split()
+                else:
+                    requested = pending.get("requested_scopes")
+                    if not isinstance(requested, list) or not requested or not all(
+                        isinstance(item, str) and item.split() == [item] and item != "unresolved"
+                        for item in requested
+                    ):
+                        raise RuntimeError(
+                            "Yandex returned no scope and this link has no recorded requested scopes. "
+                            "Start a new authorization."
+                        )
+                    granted_scopes = [str(item) for item in requested]
                 import_result = import_managed_oauth_token(
                     config=config,
                     data_dir=data_dir,
@@ -536,7 +557,7 @@ def main() -> None:
                     email=args.email,
                     account=args.account,
                     selected_app_id=app_id or None,
-                    granted_scopes=scope.split() if isinstance(scope, str) else None,
+                    granted_scopes=granted_scopes,
                 )
                 matched_index = index
                 matched_pending = pending
